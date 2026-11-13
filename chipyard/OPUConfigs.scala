@@ -57,6 +57,25 @@ class VMEV128D64ShuttleConfig extends Config(
   new shuttle.common.WithNShuttleCores(1) ++
   new chipyard.config.AbstractConfig)
 
+// VMEV128D64ShuttleConfig with deeper vector load queues, so the frontend can run
+// a whole tk=4 k-step (12 operand-row loads) ahead of the OPU: VMU load
+// instruction queue 8 -> 16, backend load issue queue 6 -> 12
+class VMEV128D64DeepQShuttleConfig extends Config(
+  new saturn.shuttle.WithShuttleVectorUnit(128, 64, VectorParams.opuParams.copy(vliqEntries = 16, vlissqEntries = 12)) ++
+  new chipyard.config.WithSystemBusWidth(64) ++
+  new shuttle.common.WithShuttleTileBeatBytes(8) ++
+  new shuttle.common.WithNShuttleCores(1) ++
+  new chipyard.config.AbstractConfig)
+
+// VMEV128D64ShuttleConfig plus the OPU's column readout pipe, so vme-directed's
+// and vme-m4-transpose's column-pattern sf.vtmv.v.t checks can pass
+class VMEV128D64ColShuttleConfig extends Config(
+  new saturn.shuttle.WithShuttleVectorUnit(128, 64, VectorParams.opuParams.copy(useOpuColReadout = true)) ++
+  new chipyard.config.WithSystemBusWidth(64) ++
+  new shuttle.common.WithShuttleTileBeatBytes(8) ++
+  new shuttle.common.WithNShuttleCores(1) ++
+  new chipyard.config.AbstractConfig)
+
 class VMEV256D128ShuttleConfig extends Config(
   new saturn.shuttle.WithShuttleVectorUnit(256, 128, VectorParams.opuParams) ++
   new chipyard.config.WithSystemBusWidth(128) ++

@@ -54,7 +54,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   val vlissq = Module(new IssueQueue(vParams.vlissqEntries, 1))
   val vsissq = Module(new IssueQueue(vParams.vsissqEntries, 1))
   val vpissq = Module(new IssueQueue(vParams.vpissqEntries, 2)) // permute/reduction
-  val vxissqs = xissParams.map(q => Module(new IssueQueue(q.depth, q.seqs.size + 1)).suggestName(s"vxissq_${q.name}")) // +1 hack for opu
+  val vxissqs = xissParams.map(q => Module(new IssueQueue(q.depth, q.seqs.size + 2)).suggestName(s"vxissq_${q.name}")) // +2 hack for the opu sequencers
 
   val vxus = xissParams.map(_.seqs.map(s => Module(new ExecutionUnit(s.fus, s.name)).suggestName(s"vxu${s.name}")))
   val flat_vxus = vxus.flatten
@@ -68,11 +68,13 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     Module(new ExecuteSequencer(s.insns, maxPipeDepth, s.fus.size)).suggestName(s"vxs${s.name}")
   ))
 
+  // opacc/zero/move-in and tile readout issue from separate sequencers
   val vos = Option.when(useOpu) { Module(new OuterProductSequencer) }
-  val all_supported_insns = xissParams.map(_.insns).flatten ++ vos.map(_.opu_insns).getOrElse(Nil)
+  val vors = Option.when(useOpu) { Module(new OuterProductReadoutSequencer) }
+  val all_supported_insns = xissParams.map(_.insns).flatten ++ vos.map(_.opu_insns).getOrElse(Nil) ++ vors.map(_.opu_insns).getOrElse(Nil)
   val vps = Module(new SpecialSequencer(all_supported_insns))
 
-  val allSeqs = Seq(vls, vss, vps) ++ vxs.flatten ++ vos
+  val allSeqs = Seq(vls, vss, vps) ++ vxs.flatten ++ vos ++ vors
   val allIssQs = Seq(vlissq, vsissq, vpissq) ++ vxissqs
 
   val flat_vxs = vxs.flatten
@@ -101,7 +103,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     IssueGroup(vsissq, Seq(vss)),
     IssueGroup(vpissq, Seq(vps)),
   ) ++ (vxissqs.zip(vxs).zipWithIndex.map { case ((q, seqs), i) =>
-    val s = if (i == 0 && useOpu) (seqs ++ vos) else seqs
+    val s = if (i == 0 && useOpu) (seqs ++ vos ++ vors) else seqs
     IssueGroup(q, s)
   })
 
@@ -179,7 +181,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
 
   var flat_vxu_id: Int = 0
 
-  val vos_wsboard = vos.map(_.io.wsboard).getOrElse(0.U)
+  val vos_wsboard = vors.map(_.io.wsboard).getOrElse(0.U)
   for ((group, i) <- issGroups.zipWithIndex) {
     val otherIssGroups = issGroups.zipWithIndex.filter(_._2 != i).map(_._1)
     val otherIssqs = otherIssGroups.map(_.issq)
@@ -264,6 +266,14 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
       s.io.dis.bits := group.issq.io.deq.bits.viewAsSupertype(new BackendIssueInst)
     }
     group.issq.io.deq.ready := (valid_seqs & ready_seqs) =/= 0.U
+  }
+
+  // MRF (tile) hazards between the two OPU sequencers: a readout waits for
+  // older writes to its tile, and an opacc/zero/move-in for older readouts of it
+  for (vos <- vos; vors <- vors) {
+    vos.io.older_mrf_reads := Mux(vatOlder(vors.io.vat, vos.io.vat), vors.io.mrf_rintent, 0.U)
+    vors.io.older_mrf_writes := vos.io.mrf_inflight |
+      Mux(vatOlder(vos.io.vat, vors.io.vat), vos.io.mrf_wintent, 0.U)
   }
 
   // ======================================
@@ -375,6 +385,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     vrf.io.vxs(flat_vxs.size).rvd.req.valid := false.B
     vrf.io.vxs(flat_vxs.size).rvd.req.bits := DontCare
     vos.get.io.iss.ready := true.B
+    vors.get.io.iss.ready := true.B
 
     val vopu_ctrl_reg = Reg(new OuterProductControl)
     vopu_ctrl_reg := vos.get.io.iss.bits
@@ -414,6 +425,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     }
 
     vopu.io.op := vopu_ctrl_reg
+    vopu.io.readout := RegNext(vors.get.io.iss.bits)
   }
 
 
@@ -438,19 +450,19 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   }
 
 
-  // Sepecial OPU connection
-  vos.foreach { vos =>
-    vrf.io.vxs(flat_vxs.size).pipe_write_req <> vos.io.pipe_write_req
-    vrf.io.pipe_writes(flat_vxs.size).valid := vos.io.write.valid
-    vrf.io.pipe_writes(flat_vxs.size).bits.eg := vos.io.write.bits
+  // Sepecial OPU connection: readouts write back through the OPU's pipe write port
+  vors.foreach { vors =>
+    vrf.io.vxs(flat_vxs.size).pipe_write_req <> vors.io.pipe_write_req
+    vrf.io.pipe_writes(flat_vxs.size).valid := vors.io.write.valid
+    vrf.io.pipe_writes(flat_vxs.size).bits.eg := vors.io.write.bits
     vrf.io.pipe_writes(flat_vxs.size).bits.data := RegEnable(
-      if (useOpuColReadout) Mux(vos.io.write_col, vopu.get.io.out_col.get.asUInt, vopu.get.io.out.asUInt)
+      if (useOpuColReadout) Mux(vors.io.write_col, vopu.get.io.out_col.get.asUInt, vopu.get.io.out.asUInt)
       else vopu.get.io.out.asUInt,
-      vos.io.write_reg_enable)
-    vrf.io.pipe_writes(flat_vxs.size).bits.mask := vos.io.write_mask
+      vors.io.write_reg_enable)
+    vrf.io.pipe_writes(flat_vxs.size).bits.mask := vors.io.write_mask
 
-    when (vos.io.write.valid) {
-      printf("OPU-WRITE: eg=%d data=%x\n", vos.io.write.bits, vrf.io.pipe_writes(flat_vxs.size).bits.data)
+    when (vors.io.write.valid) {
+      printf("OPU-WRITE: eg=%d data=%x\n", vors.io.write.bits, vrf.io.pipe_writes(flat_vxs.size).bits.data)
     }
 
     vrf.io.iter_writes(flat_vxs.size).valid := false.B
@@ -612,6 +624,28 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   vxs.flatten.foreach(xs => clearVat(xs.io.iss.fire && xs.io.iss.bits.tail, xs.io.iss.bits.vat))
   vos.foreach { vos =>
     clearVat(vos.io.iss.fire && vos.io.tail, vos.io.vat)
+  }
+  vors.foreach { vors =>
+    clearVat(vors.io.iss.fire && vors.io.tail, vors.io.vat)
+  }
+
+  // +opu_trace=1: per-cycle dispatch state, to line up with OuterProductSequencer's
+  // OPS: and OuterProductReadoutSequencer's OPR: lines. The int issue queue's head
+  // waits on one of its sequencers (int_seq bits: 0 = int vxs, 1 = vos, 2 = vors);
+  // issq_stall bits (vls, vss, vps, int, fp) are full issue queues holding up the vdq.
+  for (vos <- vos; vors <- vors) {
+    val trace = PlusArg("opu_trace", docstring = "Print per-cycle OPU sequencer and dispatch stall reasons") =/= 0.U
+    val trace_cycle = RegInit(0.U(64.W))
+    trace_cycle := trace_cycle + 1.U
+    val int_issq = vxissqs.head
+    val int_vxs = vxs.head.head
+    when (trace && (vdq.io.deq.valid || int_issq.io.deq.valid || vos.io.busy || vors.io.busy || int_vxs.io.busy)) {
+      printf("BE: c=%d in_v=%d in_r=%d vdq_v=%d vdq_r=%d issq_stall=%b int_v=%d int_seq=%b int_vat=%d int_r=%d vos=%d vors=%d vxs=%d vxs_fire=%d vls=%d vls_fire=%d vss=%d vss_fire=%d\n",
+        trace_cycle, io.dis.valid, io.dis.ready, vdq.io.deq.valid, vdq.io.deq.ready, issq_stall.asUInt,
+        int_issq.io.deq.valid, int_issq.io.deq.bits.seq, int_issq.io.deq.bits.vat, int_issq.io.deq.ready,
+        vos.io.busy, vors.io.busy, int_vxs.io.busy, int_vxs.io.iss.fire,
+        vls.io.busy, vls.io.iss.fire, vss.io.busy, vss.io.iss.fire)
+    }
   }
 
   // Signalling to frontend

@@ -70,6 +70,7 @@ bmarks = \
 	vme-i8-gemm \
 	vme-fp8-gemm \
 	vme-fused-lm2-gemm-transpose \
+	vme-fused-gemm-transpose-dbuf \
 	vme-m4-transpose \
 	mmt4d \
 

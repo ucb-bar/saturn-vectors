@@ -34,6 +34,11 @@ trait HasOPUParams extends HasVectorParams { this: HasCoreParameters =>
   def regsPerTileReg = (vLen/dLen) * (vLen/dLen)
   def regsPerCell = regsPerTileReg * opuParams.nMrfRegs
   def cellRegIdxBits = log2Ceil(regsPerCell)
+  // A cell's MRF has one bank per architectural tile; a cell register index is
+  // {tile (bank), sub-tile entry within the bank}.
+  def bankEntryBits = log2Ceil(regsPerTileReg)
+  def mrfBank(idx: UInt): UInt = idx >> bankEntryBits
+  def mrfEntry(idx: UInt): UInt = if (bankEntryBits == 0) 0.U else idx(bankEntryBits-1, 0)
   def prodWidth = opuParams.aWidth + opuParams.bWidth
 
   def clusterXdim = opuParams.cWidth / opuParams.bWidth
@@ -60,22 +65,31 @@ class OuterProductCell(implicit p: Parameters) extends CoreModule()(p) with HasO
     val e5m2_l = if (useMxOPU) Some(Input(Bool())) else None  // A operand is E5M2 (else E4M3)
     val e5m2_t = if (useMxOPU) Some(Input(Bool())) else None  // B operand is E5M2 (else E4M3)
     val rm = if (useMxOPU) Some(Input(UInt(3.W))) else None   // frm for the FP32 accumulate
-    val mrf_idx = Input(UInt(cellRegIdxBits.W)) // Index for µarch register to access
+    val mrf_idx = Input(UInt(cellRegIdxBits.W)) // µarch register accumulated, zeroed or moved into
     val macc = Input(Bool())     // qualified by tm/tn enables
     val zero = Input(Bool())     // qualified by tm/tn enables
     val mvin = Input(Bool())     // qualified by cell position and vl
     val mvin_data = Input(UInt(opuParams.cWidth.W))
+    val out_idx = Input(UInt(cellRegIdxBits.W)) // µarch register driven onto out (readout)
     val out = Output(UInt(opuParams.cWidth.W))
   })
-  // Matrix Register + Logic
-  val regs = Reg(Vec(regsPerCell, UInt(opuParams.cWidth.W)))
+  // Matrix Register + Logic. Each tile has its own single-read-port bank, so a
+  // readout of one tile can share a cycle with an opacc into another (the
+  // sequencers never put both on the same tile).
+  val banks = Seq.fill(opuParams.nMrfRegs)(Reg(Vec(regsPerTileReg, UInt(opuParams.cWidth.W))))
+  // An accumulation claims its bank's read port; every other bank serves the readout
+  val bank_rdata = VecInit(banks.zipWithIndex.map { case (bank, b) =>
+    val acc_port = io.macc && mrfBank(io.mrf_idx) === b.U
+    bank(Mux(acc_port, mrfEntry(io.mrf_idx), mrfEntry(io.out_idx)))
+  })
+  val acc = bank_rdata(mrfBank(io.mrf_idx))
 
   val is_fp8 = io.fp8.getOrElse(false.B)
   val int_macc = io.macc && !is_fp8
   val a_ext = Cat(io.signed_l && io.in_l(opuParams.aWidth-1), io.in_l).asSInt
   val b_ext = Cat(io.signed_t && io.in_t(opuParams.bWidth-1), io.in_t).asSInt
   val prod = a_ext * b_ext
-  val sum_int = (regs(io.mrf_idx).asSInt + prod).asUInt
+  val sum_int = (acc.asSInt + prod).asUInt
 
   val mrf_idx_pipe = Wire(UInt(cellRegIdxBits.W))
   val fp8_macc_complete = Wire(Bool())
@@ -102,7 +116,7 @@ class OuterProductCell(implicit p: Parameters) extends CoreModule()(p) with HasO
     fma.io.detectTininess := hardfloat.consts.tininess_afterRounding
     fma.io.a := f8aw
     fma.io.b := f8bw
-    fma.io.c := FType.S.recode(regs(io.mrf_idx))
+    fma.io.c := FType.S.recode(acc)
     // Pipeline the destination index to match FMA latency
     mrf_idx_pipe := Pipe(f8macc, io.mrf_idx, fp8MaccLatency).bits
 
@@ -114,22 +128,23 @@ class OuterProductCell(implicit p: Parameters) extends CoreModule()(p) with HasO
     sum_fp8 := 0.U
   }
 
-  // The sequencer never overlaps an in-flight FP8 write with another access to
-  // the same entry, nor with any non-FP8 operation.
-  for (i <- 0 until regsPerCell) {
-    val hit = io.mrf_idx === i.U
-    val fp8_hit = fp8_macc_complete && mrf_idx_pipe === i.U
+  // The sequencers never overlap an in-flight FP8 write with another access to
+  // the same entry, a readout of its tile, or any non-FP8 write, so each bank
+  // takes at most one write per cycle.
+  for (b <- 0 until opuParams.nMrfRegs; e <- 0 until regsPerTileReg) {
+    val hit = io.mrf_idx === (b * regsPerTileReg + e).U
+    val fp8_hit = fp8_macc_complete && mrf_idx_pipe === (b * regsPerTileReg + e).U
     when (fp8_hit) {
-      regs(i) := sum_fp8
+      banks(b)(e) := sum_fp8
     } .elsewhen (hit && int_macc) {
-      regs(i) := sum_int
+      banks(b)(e) := sum_int
     } .elsewhen (hit && io.zero) {
-      regs(i) := 0.U
+      banks(b)(e) := 0.U
     } .elsewhen (hit && io.mvin) {
-      regs(i) := io.mvin_data
+      banks(b)(e) := io.mvin_data
     }
   }
-  io.out := regs(io.mrf_idx)
+  io.out := bank_rdata(mrfBank(io.out_idx))
 }
 
 class OuterProductCluster(implicit p : Parameters) extends CoreModule()(p) with HasOPUParams {
@@ -144,9 +159,14 @@ class OuterProductCluster(implicit p : Parameters) extends CoreModule()(p) with 
     val in_pipe_h   = if (useOpuColReadout) Some(Input(UInt(opuParams.cWidth.W))) else None
     val out_pipe_h  = if (useOpuColReadout) Some(Output(UInt(opuParams.cWidth.W))) else None
 
+    // opacc / zero / move-in; row_idx/col_idx select the cell a move-in writes
     val mrf_idx = Input(UInt(cellRegIdxBits.W))
     val row_idx = Input(UInt(log2Ceil(clusterYdim).W))
     val col_idx = Input(UInt(log2Ceil(clusterXdim).W))
+    // readout: register out_idx of cell (out_row_idx, out_col_idx) feeds the pipes
+    val out_idx     = Input(UInt(cellRegIdxBits.W))
+    val out_row_idx = Input(UInt(log2Ceil(clusterYdim).W))
+    val out_col_idx = Input(UInt(log2Ceil(clusterXdim).W))
 
     val macc    = Input(Bool())
     val zero    = Input(Bool())
@@ -179,6 +199,7 @@ class OuterProductCluster(implicit p : Parameters) extends CoreModule()(p) with 
       cell.io.in_l  := io.in_l(i)
       cell.io.in_t  := io.in_t(j)
       cell.io.mrf_idx := io.mrf_idx
+      cell.io.out_idx := io.out_idx
       cell.io.signed_l := io.signed_l
       cell.io.signed_t := io.signed_t
       if (useMxOPU) {
@@ -202,7 +223,7 @@ class OuterProductCluster(implicit p : Parameters) extends CoreModule()(p) with 
 
   pipe := Mux(io.shift,
     io.in_pipe,
-    cell_outs(io.row_idx)(io.col_idx)
+    cell_outs(io.out_row_idx)(io.out_col_idx)
   )
   io.out_pipe := pipe
 
@@ -210,12 +231,13 @@ class OuterProductCluster(implicit p : Parameters) extends CoreModule()(p) with 
     val pipe_h = Reg(UInt(opuParams.cWidth.W))
     pipe_h := Mux(io.shift_h,
       io.in_pipe_h.get,
-      cell_outs(io.col_idx)(io.row_idx)
+      cell_outs(io.out_col_idx)(io.out_row_idx)
     )
     io.out_pipe_h.get := pipe_h
   }
 }
 
+// opacc (sf.mm), tile zero and move-in, issued by OuterProductSequencer
 class OuterProductControl(implicit p: Parameters) extends CoreBundle()(p) with HasOPUParams {
   val clock_enable = Bool()
 
@@ -228,13 +250,11 @@ class OuterProductControl(implicit p: Parameters) extends CoreBundle()(p) with H
   val col_idx    = Vec(yDim, UInt(log2Ceil(clusterXdim).W))
   val macc       = Vec(yDim, Bool())
   val zero       = Vec(yDim, Bool())
-  val shift      = Vec(yDim, Bool())
   val mvin       = Vec(yDim, Bool())
   val row_en     = Vec(yDim, Vec(clusterYdim, Bool()))
 
   // same values broadcast vertically (one per cluster column)
   val mvin_col   = Vec(xDim, Bool())
-  val shift_h    = Vec(xDim, Bool())
   val col_en     = Vec(xDim, Vec(clusterXdim, Bool()))
 
   // per element position in a DLEN-bit group of 32-bit elements
@@ -249,12 +269,27 @@ class OuterProductControl(implicit p: Parameters) extends CoreBundle()(p) with H
   val rm         = if (useMxOPU) Some(UInt(3.W)) else None
 }
 
+// tile readout (sf.vtmv.v.t), issued by OuterProductReadoutSequencer
+class OuterProductReadoutControl(implicit p: Parameters) extends CoreBundle()(p) with HasOPUParams {
+  val clock_enable = Bool()
+
+  // same values broadcast horizontally (one per cluster row)
+  val mrf_idx    = Vec(yDim, UInt(cellRegIdxBits.W))
+  val row_idx    = Vec(yDim, UInt(log2Ceil(clusterYdim).W))
+  val col_idx    = Vec(yDim, UInt(log2Ceil(clusterXdim).W))
+  val shift      = Vec(yDim, Bool())
+
+  // same values broadcast vertically (one per cluster column)
+  val shift_h    = Vec(xDim, Bool())
+}
+
 
 class OuterProductUnit(implicit p: Parameters) extends CoreModule()(p) with HasOPUParams {
   require(xDim == yDim && clusterXdim == clusterYdim, "OPU array must be square")
 
   val io = IO(new Bundle {
     val op = Input(new OuterProductControl)
+    val readout = Input(new OuterProductReadoutControl)
     val out = Output(Vec(xDim, UInt(opuParams.cWidth.W))) // row readout, one element per cluster column
     // column readout, one element per cluster row
     val out_col = if (useOpuColReadout) Some(Output(Vec(yDim, UInt(opuParams.cWidth.W)))) else None
@@ -262,10 +297,10 @@ class OuterProductUnit(implicit p: Parameters) extends CoreModule()(p) with HasO
   })
 
   // clock gating
-  val gated_clock = ClockGate(clock, io.op.clock_enable, "opu_clock_gate")
+  val gated_clock = ClockGate(clock, io.op.clock_enable || io.readout.clock_enable, "opu_clock_gate")
 
   // Force OuterProductUnit to have logic to be syn-mappable
-  io.YOU_SHALL_PASS := io.op.macc(0) & io.op.macc(0) | io.op.shift(0)
+  io.YOU_SHALL_PASS := io.op.macc(0) & io.op.macc(0) | io.readout.shift(0)
   dontTouch(io.YOU_SHALL_PASS)
 
   val clusters = Seq.fill(yDim, xDim)(withClock(gated_clock) { Module(new OuterProductCluster) })
@@ -276,7 +311,7 @@ class OuterProductUnit(implicit p: Parameters) extends CoreModule()(p) with HasO
       // column broadcast signals
       cluster.io.in_t      := io.op.in_t(j)
       cluster.io.mvin_col  := io.op.mvin_col(j)
-      cluster.io.shift_h   := io.op.shift_h(j)
+      cluster.io.shift_h   := io.readout.shift_h(j)
       cluster.io.col_en    := io.op.col_en(j)
       cluster.io.mv_en_row := io.op.mv_en(j)
       // row broadcast signals
@@ -284,9 +319,12 @@ class OuterProductUnit(implicit p: Parameters) extends CoreModule()(p) with HasO
       cluster.io.mrf_idx   := io.op.mrf_idx(i)
       cluster.io.row_idx   := io.op.row_idx(i)
       cluster.io.col_idx   := io.op.col_idx(i)
+      cluster.io.out_idx     := io.readout.mrf_idx(i)
+      cluster.io.out_row_idx := io.readout.row_idx(i)
+      cluster.io.out_col_idx := io.readout.col_idx(i)
       cluster.io.macc      := io.op.macc(i)
       cluster.io.zero      := io.op.zero(i)
-      cluster.io.shift     := io.op.shift(i)
+      cluster.io.shift     := io.readout.shift(i)
       cluster.io.mvin      := io.op.mvin(i)
       cluster.io.row_en    := io.op.row_en(i)
       cluster.io.mv_en_col := io.op.mv_en(i)
