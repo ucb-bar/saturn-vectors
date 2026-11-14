@@ -26,6 +26,10 @@
 //                                  bias slice    -> v28 (LMUL=4), loaded once per
 //                                  block since both of its tiles share columns
 //
+// The _asm variants run the K loop as hand-scheduled asm. The kbias variants
+// instead fold the bias into the matmul as an extra k-step, so the readout is
+// just move + store, in two chains (v24, v28); their bias must fit in 16 bits.
+//
 // Also runs, for comparison: the original vme_gemm_2x2_bias (k4), and the
 // 2x1 blocking without the software pipelining (one tile pair, readout after
 // each block's K loop).
@@ -36,6 +40,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <riscv_vector.h>
 
 #ifndef M_BLOCKS
 #define M_BLOCKS 2      // M = M_BLOCKS * 2 * TE
@@ -308,8 +313,9 @@ static void vme_gemm_2x1_bias(uint32_t* c, const uint8_t* at, const uint8_t* b,
 //    its load, and loads alternate with scalar ops so a load (lane 0) and an
 //    add (lane 1) can issue together;
 //  - a readout slot: rows d->left down to stop of the block being drained,
-//    under e32w1, skipped (with its type switches) when there are none.
-#define DBUF_ASM_STEP(UP, DN)                                                                  \
+//    under e32w1, skipped (with its type switches) when there are none. ROWS
+//    is the slot's row loop: DBUF_ASM_ROWS_BIAS_ADD or DBUF_ASM_ROWS_PAIRS.
+#define DBUF_ASM_STEP_(UP, DN, ROWS)                                                           \
   asm volatile(                                                                                \
     ".insn r 0x77, 0, 0x79, " UP ", x16, x0\n\t"                                              \
     ".insn r 0x77, 0, 0x79, " DN ", x16, x8\n\t"                                              \
@@ -329,15 +335,7 @@ static void vme_gemm_2x1_bias(uint32_t* c, const uint8_t* at, const uint8_t* b,
     ".insn 4, " VME_MSETMTYPEI_E32W1 "\n\t"                                                    \
     ".insn 4, " VME_MSETMTYPEI_E32W1 "\n\t"                                                    \
     ".insn r 0x57, 7, 0x44, x0, %[te], x0\n\t"                    /* sf.msettn te */          \
-    "1: bne %[left], %[te], 2f\n\t"                                                            \
-    "mv %[tss], %[tssl]\n\t"                                      /* lower tile's row 0 */    \
-    "2: .insn r 0x57, 6, 0x21, x24, %[tss], x31\n\t"              /* sf.vtmv.v.t v24 */       \
-    "addi %[tss], %[tss], 1\n\t"                                                               \
-    "vadd.vv v24, v24, v28\n\t"                                                                \
-    "addi %[left], %[left], -1\n\t"                                                            \
-    "vse32.v v24, (%[dst])\n\t"                                                                \
-    "add %[dst], %[dst], %[nst]\n\t"                                                           \
-    "bltu %[stop], %[left], 1b\n\t"                                                            \
+    ROWS                                                                                       \
     ".insn 4, " VME_MSETMTYPEI_E8W4A "\n\t"                                                    \
     ".insn 4, " VME_MSETMTYPEI_E8W4A "\n\t"                                                    \
     ".insn r 0x57, 7, 0x44, x0, %[te], x0\n\t"                    /* sf.msettn te */          \
@@ -352,6 +350,38 @@ static void vme_gemm_2x1_bias(uint32_t* c, const uint8_t* at, const uint8_t* b,
       [stop] "r"(stop), [te] "r"(te), [tssl] "r"(d->tss_lower), [nst] "r"(nst),               \
       [four] "r"(four)                                                                         \
     : "memory")
+
+// One row per iteration: tile row -> v24, add the bias slice in v28, store
+#define DBUF_ASM_ROWS_BIAS_ADD                                                                 \
+    "1: bne %[left], %[te], 2f\n\t"                                                            \
+    "mv %[tss], %[tssl]\n\t"                                      /* lower tile's row 0 */    \
+    "2: .insn r 0x57, 6, 0x21, x24, %[tss], x31\n\t"              /* sf.vtmv.v.t v24 */       \
+    "addi %[tss], %[tss], 1\n\t"                                                               \
+    "vadd.vv v24, v24, v28\n\t"                                                                \
+    "addi %[left], %[left], -1\n\t"                                                            \
+    "vse32.v v24, (%[dst])\n\t"                                                                \
+    "add %[dst], %[dst], %[nst]\n\t"                                                           \
+    "bltu %[stop], %[left], 1b\n\t"
+
+// Two rows per iteration with the bias already in the tile: rows to v24 and
+// v28 (two chains, so the next row's move doesn't wait for this row's store),
+// then stored. Needs left - stop and te even.
+#define DBUF_ASM_ROWS_PAIRS                                                                    \
+    "1: bne %[left], %[te], 2f\n\t"                                                            \
+    "mv %[tss], %[tssl]\n\t"                                      /* lower tile's row 0 */    \
+    "2: .insn r 0x57, 6, 0x21, x24, %[tss], x31\n\t"              /* sf.vtmv.v.t v24 */       \
+    "addi %[t0], %[tss], 1\n\t"                                                                \
+    "addi %[tss], %[tss], 2\n\t"                                                               \
+    ".insn r 0x57, 6, 0x21, x28, %[t0], x31\n\t"                  /* sf.vtmv.v.t v28 */       \
+    "add %[t1], %[dst], %[nst]\n\t"                                                            \
+    "vse32.v v24, (%[dst])\n\t"                                                                \
+    "addi %[left], %[left], -2\n\t"                                                            \
+    "vse32.v v28, (%[t1])\n\t"                                                                 \
+    "add %[dst], %[t1], %[nst]\n\t"                                                            \
+    "bltu %[stop], %[left], 1b\n\t"
+
+#define DBUF_ASM_STEP(UP, DN) DBUF_ASM_STEP_(UP, DN, DBUF_ASM_ROWS_BIAS_ADD)
+#define KBIAS_ASM_STEP(UP, DN) DBUF_ASM_STEP_(UP, DN, DBUF_ASM_ROWS_PAIRS)
 
 // block_2x1 with a readout slot of `per` rows after every g-th k-step (and the
 // last), and every k-step whose successor is also a full tk = 4 done by
@@ -454,9 +484,169 @@ static void vme_gemm_2x1_bias_asm(uint32_t* c, const uint8_t* at, const uint8_t*
 }
 
 // ---------------------------------------------------------------------------
+// Bias folded into the matmul ("kbias"). At low K the kernels above are bound
+// by the readout, whose per-row bias add (vadd.vv, waiting on its row's move)
+// holds up the sf.mm queued behind it in the shared in-order issue queue.
+// Here each block starts with one extra tk = 4 step that accumulates the bias
+// into the tiles, so the readout is just sf.vtmv.v.t + vse32, and with v28
+// free it runs as two chains (v24, v28).
+//
+// The bias step: A rows (1, 1, -128, -128), the same for every tile row, and
+// B rows d0..d3 with bias[n] = d0 + d1 - 128 (d2 + d3), all int8, through the
+// same signed sf.mm as the K loop. Four int8 products cover a 16-bit bias:
+// bias must be in [-32768, 32767].
 
+static int8_t bias_dig[4 * MAX_N] __attribute__((aligned(64)));   // bias digit rows: bias_dig[j*N + n]
+
+// Splits bias[0..N) into the B rows of the bias step: with s = min(-floor(x/128), 254)
+// and r = x + 128 s (both in [-256, 254]), d0 + d1 = r and d2 + d3 = s, halved.
+static void bias_digits(int8_t* bd, const int32_t* bias, size_t N) {
+  for (size_t n = 0, vl; n < N; n += vl) {
+    vl = __riscv_vsetvl_e32m4(N - n);
+    vint32m4_t x = __riscv_vle32_v_i32m4(bias + n, vl);
+    vint32m4_t s = __riscv_vmin_vx_i32m4(__riscv_vneg_v_i32m4(__riscv_vsra_vx_i32m4(x, 7, vl), vl), 254, vl);
+    vint32m4_t r = __riscv_vadd_vv_i32m4(x, __riscv_vsll_vx_i32m4(s, 7, vl), vl);
+    vint32m4_t d0 = __riscv_vsra_vx_i32m4(r, 1, vl);
+    vint32m4_t d2 = __riscv_vsra_vx_i32m4(s, 1, vl);
+#define VME_STORE_DIGITS(row, v) \
+    __riscv_vse8_v_i8m1(bd + (row) * N + n, __riscv_vncvt_x_x_w_i8m1(__riscv_vncvt_x_x_w_i16m2((v), vl), vl), vl)
+    VME_STORE_DIGITS(0, d0);
+    VME_STORE_DIGITS(1, __riscv_vsub_vv_i32m4(r, d0, vl));
+    VME_STORE_DIGITS(2, d2);
+    VME_STORE_DIGITS(3, __riscv_vsub_vv_i32m4(s, d2, vl));
+#undef VME_STORE_DIGITS
+  }
+}
+
+// The bias step's operands (under e8w4): the constant A rows in both tiles'
+// A windows, and this block's columns of the digit rows as B
+static inline __attribute__((always_inline)) void load_bias_step(const int8_t* bd, size_t ldb) {
+  long one = 1, m128 = -128;
+  asm volatile("vmv.v.x v0, %0\n\t"  "vmv.v.x v2, %0\n\t"  "vmv.v.x v4, %1\n\t"  "vmv.v.x v6, %1\n\t"
+               "vmv.v.x v8, %0\n\t"  "vmv.v.x v10, %0\n\t" "vmv.v.x v12, %1\n\t" "vmv.v.x v14, %1"
+               : : "r"(one), "r"(m128));
+  VME_LOAD_ROW("v16", bd);
+  VME_LOAD_ROW("v18", bd + ldb);
+  VME_LOAD_ROW("v20", bd + 2 * ldb);
+  VME_LOAD_ROW("v22", bd + 3 * ldb);
+}
+
+// drain_rows for the kbias kernels (under e32w1): up to n more rows of d's
+// block, two at a time into v24 and v28, stored as they are. n even.
+static inline __attribute__((always_inline)) void drain_rows2(drain_t* d, size_t n, size_t N, size_t te) {
+  size_t stop = d->left > n ? d->left - n : 0;
+  while (d->left > stop) {
+    if (d->left == te) d->tss = d->tss_lower;
+    VME_VTMV_V_T(24, d->tss);
+    VME_VTMV_V_T(28, d->tss + 1);
+    asm volatile("vse32.v v24, (%0)" : : "r"(d->dst) : "memory");
+    asm volatile("vse32.v v28, (%0)" : : "r"(d->dst + N) : "memory");
+    d->tss += 2;
+    d->dst += 2 * N;
+    d->left -= 2;
+  }
+}
+
+// block_2x1_asm with the bias step first: the tile pair is zeroed and the bias
+// step's operands loaded, then each KBIAS_ASM_STEP issues the loaded step's
+// sf.mm pair (the bias step first) and loads the next full k-step, with a
+// readout slot of `per` rows after every step; the last loaded step and a
+// partial one (1..3 rows) take the C path. `pair` must be a constant.
+static inline __attribute__((always_inline)) void
+block_2x1_kbias_asm(int pair, const uint8_t* at, const uint8_t* b, const int8_t* bd,
+                    size_t m0, size_t n0, size_t M, size_t N, size_t K, size_t te,
+                    size_t per, int* cfg, drain_t* d) {
+  const uint8_t* pa0 = at + m0;
+  const uint8_t* pa1 = at + m0 + te;
+  const uint8_t* pb = b + n0;
+  size_t lda = M, lda2 = 2 * M, lda3 = 3 * M, lda4 = 4 * M;
+  size_t ldb = N, ldb2 = 2 * N, ldb3 = 3 * N, ldb4 = 4 * N;
+  size_t nst = N * sizeof(uint32_t), four = 4, t0, t1, t2;
+  cfg_mm(cfg, te, 4);
+  if (pair) { VME_VTZERO(2); VME_VTZERO(3); } else { VME_VTZERO(0); VME_VTZERO(1); }
+  load_bias_step(bd + n0, N);
+  size_t k0 = 0;  // first row of the next step to load
+  for (; k0 + 4 <= K; k0 += 4) {
+    size_t stop = d->left > per ? d->left - per : 0;
+    if (pair) KBIAS_ASM_STEP("x17", "x25"); else KBIAS_ASM_STEP("x1", "x9");
+  }
+  *cfg = 4;  // the asm steps leave e8w4 with tk = 4
+  // the last loaded step: full (or the bias step, if K < 4)
+  if (pair) VME_MM_S_S(2, 0, 16); else VME_MM_S_S(0, 0, 16);
+  if (pair) VME_MM_S_S(3, 8, 16); else VME_MM_S_S(1, 8, 16);
+  if (k0 < K) {
+    size_t kk = K - k0;
+    load_k_2x1(pa0, pa1, pb, M, N, kk);
+    if (d->left) {
+      cfg_mv(cfg, te);
+      drain_rows2(d, per, N, te);
+    }
+    cfg_mm(cfg, te, kk);
+    if (pair) VME_MM_S_S(2, 0, 16); else VME_MM_S_S(0, 0, 16);
+    if (pair) VME_MM_S_S(3, 8, 16); else VME_MM_S_S(1, 8, 16);
+  }
+  if (d->left) {
+    cfg_mv(cfg, te);
+    drain_rows2(d, per, N, te);
+  }
+}
+
+// Software-pipelined like vme_gemm_2x1_bias_dbuf_asm_g1, with the bias folded
+// into the matmul: block j's steps accumulate into one tile pair while block
+// j-1 is read out of the other, `per` rows (an even count) per step
+static void vme_gemm_2x1_kbias_dbuf_asm(uint32_t* c, const uint8_t* at, const uint8_t* b,
+                                        const int32_t* bias, size_t M, size_t N, size_t K, size_t te) {
+  bias_digits(bias_dig, bias, N);
+  size_t steps = (K + 3) / 4 + 1;    // the bias step, then the k-steps
+  size_t per = (2 * te + steps - 1) / steps;
+  per += per & 1;                    // rows go in pairs, one per chain
+  int cfg = CFG_NONE;
+  drain_t d = { c, 0, 0, 0 };        // nothing to read out during the first block
+  size_t blk = 0;
+  for (size_t m0 = 0; m0 < M; m0 += 2 * te) {
+    for (size_t n0 = 0; n0 < N; n0 += te, blk++) {
+      if (blk & 1) block_2x1_kbias_asm(1, at, b, bias_dig, m0, n0, M, N, K, te, per, &cfg, &d);
+      else         block_2x1_kbias_asm(0, at, b, bias_dig, m0, n0, M, N, K, te, per, &cfg, &d);
+      cfg_mv(&cfg, te);
+      drain_rows2(&d, 2 * te, N, te);
+      drain_start(&d, c + m0 * N + n0, 2 * (blk & 1), te);
+    }
+  }
+  cfg_mv(&cfg, te);
+  drain_rows2(&d, 2 * te, N, te);
+  VME_VTDISCARD();
+}
+
+// The kbias blocks without the software pipelining (tiles 0/1, each block read
+// out right after its steps): the baseline for the variant above
+static void vme_gemm_2x1_kbias_asm(uint32_t* c, const uint8_t* at, const uint8_t* b,
+                                   const int32_t* bias, size_t M, size_t N, size_t K, size_t te) {
+  bias_digits(bias_dig, bias, N);
+  int cfg = CFG_NONE;
+  drain_t d = { c, 0, 0, 0 };
+  for (size_t m0 = 0; m0 < M; m0 += 2 * te) {
+    for (size_t n0 = 0; n0 < N; n0 += te) {
+      block_2x1_kbias_asm(0, at, b, bias_dig, m0, n0, M, N, K, te, 0, &cfg, &d);
+      cfg_mv(&cfg, te);
+      drain_start(&d, c + m0 * N + n0, 0, te);
+      drain_rows2(&d, 2 * te, N, te);
+    }
+  }
+  VME_VTDISCARD();
+}
+
+// ---------------------------------------------------------------------------
+
+#ifdef VME_TCM_BASE
+// -DVME_TCM_BASE=<addr>: put the K loop's operands in the core's tightly
+// coupled memory (e.g. 0x70000000, shuttle's WithTCM), so its operand loads
+// don't compete with C for the L2. The TCM must hold both: K_DIM*(MAX_M+MAX_N) bytes.
+static uint8_t* const at = (uint8_t*)(VME_TCM_BASE);                       // A^T, k-major: at[k*M + m]
+static uint8_t* const bm = (uint8_t*)(VME_TCM_BASE) + K_DIM * MAX_M;       // B, k-major:   bm[k*N + n]
+#else
 static uint8_t at[K_DIM * MAX_M] __attribute__((aligned(64)));   // A^T, k-major: at[k*M + m]
 static uint8_t bm[K_DIM * MAX_N] __attribute__((aligned(64)));   // B, k-major:   bm[k*N + n]
+#endif
 static int32_t c_bias[MAX_N] __attribute__((aligned(64)));       // per-output-column bias
 static uint32_t c_vme[MAX_M * MAX_N] __attribute__((aligned(64)));
 static int32_t c_ref[MAX_M * MAX_N] __attribute__((aligned(64)));
@@ -465,6 +655,25 @@ static uint32_t lcg_state = 1;
 static uint32_t lcg(void) { lcg_state = lcg_state * 1664525u + 1013904223u; return lcg_state >> 8; }
 
 static inline size_t vme_rdcycle(void) { size_t c; asm volatile("csrr %0, mcycle" : "=r"(c)); return c; }
+
+// The harness's whole-C passes, vectorized by hand (GCC -O2 leaves them scalar,
+// and at VLEN=512's M = N = 256 they otherwise dominate RTL simulation time)
+static void fill_u32(uint32_t* p, uint32_t x, size_t n) {
+  for (size_t vl; n > 0; n -= vl, p += vl) {
+    vl = __riscv_vsetvl_e32m8(n);
+    __riscv_vse32_v_u32m8(p, __riscv_vmv_v_x_u32m8(x, vl), vl);
+  }
+}
+static size_t count_mismatches(const uint32_t* a, const int32_t* b, size_t n) {
+  size_t cnt = 0;
+  for (size_t vl; n > 0; n -= vl, a += vl, b += vl) {
+    vl = __riscv_vsetvl_e32m8(n);
+    vbool4_t ne = __riscv_vmsne_vv_u32m8_b4(__riscv_vle32_v_u32m8(a, vl),
+                                            __riscv_vle32_v_u32m8((const uint32_t*)b, vl), vl);
+    cnt += __riscv_vcpop_m_b4(ne, vl);
+  }
+  return cnt;
+}
 
 typedef void (*gemm_fn_t)(uint32_t*, const uint8_t*, const uint8_t*, const int32_t*, size_t, size_t, size_t, size_t);
 
@@ -487,6 +696,9 @@ static struct {
   { "vme_gemm_2x1_bias_dbuf_asm_g2", vme_gemm_2x1_bias_dbuf_asm_g2 },
   { "vme_gemm_2x1_bias_dbuf_asm_g4", vme_gemm_2x1_bias_dbuf_asm_g4 },
   { "vme_gemm_2x1_bias_dbuf_asm_g8", vme_gemm_2x1_bias_dbuf_asm_g8 },
+  // bias folded into the matmul, two-chain readout, without and with the pipelining
+  { "vme_gemm_2x1_kbias_asm",      vme_gemm_2x1_kbias_asm },
+  { "vme_gemm_2x1_kbias_dbuf_asm", vme_gemm_2x1_kbias_dbuf_asm },
 };
 #define N_VARIANTS (sizeof(variants) / sizeof(variants[0]))
 
@@ -496,6 +708,9 @@ int main(void) {
   size_t M = M_BLOCKS * 2 * te, N = N_BLOCKS * 2 * te;
   printf("VME double-buffered fused GEMM+bias (transpose-A): TE=%lu M=%lu N=%lu, sweeping K=%lu..%lu\n",
          te, M, N, SWEEP_K(0), SWEEP_K(N_SWEEP - 1));
+#ifdef VME_TCM_BASE
+  printf("A^T and B in TCM at %p, %p\n", (void*)at, (void*)bm);
+#endif
 
   for (size_t i = 0; i < (size_t)K_DIM * M; i++) at[i] = (uint8_t)lcg();
   for (size_t i = 0; i < (size_t)K_DIM * N; i++) bm[i] = (uint8_t)lcg();
@@ -525,7 +740,7 @@ int main(void) {
 #endif
     for (size_t v = 0; v < N_VARIANTS; v++) {
       // Run once to warm up (icache/tile state), then time a second run.
-      for (size_t i = 0; i < M * N; i++) c_vme[i] = 0xdeadbeef;
+      fill_u32(c_vme, 0xdeadbeef, M * N);
 #ifndef NO_WARMUP
       variants[v].fn(c_vme, at, bm, c_bias, M, N, K, te);
 #endif
@@ -535,14 +750,13 @@ int main(void) {
 
       size_t ndiverge = 0;
 #if VERIFY
-      for (size_t i = 0; i < M; i++) {
-        for (size_t j = 0; j < N; j++) {
-          if ((int32_t)c_vme[i * N + j] != c_ref[i * N + j]) {
-            if (ndiverge < 8)
-              printf("DIVERGENCE %s K=%lu C[%lu][%lu]: got 0x%08x, expected 0x%08x\n",
-                     variants[v].name, K, i, j, c_vme[i * N + j], (uint32_t)c_ref[i * N + j]);
-            ndiverge++;
-          }
+      // the slow printing walk only on a mismatch
+      ndiverge = count_mismatches(c_vme, c_ref, M * N);
+      for (size_t i = 0, shown = 0; ndiverge && i < M * N && shown < 8; i++) {
+        if ((int32_t)c_vme[i] != c_ref[i]) {
+          printf("DIVERGENCE %s K=%lu C[%lu][%lu]: got 0x%08x, expected 0x%08x\n",
+                 variants[v].name, K, i / N, i % N, c_vme[i], (uint32_t)c_ref[i]);
+          shown++;
         }
       }
 #endif

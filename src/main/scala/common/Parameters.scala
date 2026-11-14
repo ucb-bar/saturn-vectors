@@ -61,19 +61,21 @@ object VectorParams {
     useMxConversion = true,
   )
 
+  // OPU kernels stream a tile's operand rows as many short (LMUL=1) loads: a
+  // tk=4 k-step loads 12 rows, so the load queues hold a whole k-step ahead
   def opuParams = genParams.copy(
-    vliqEntries = 8, // beef this up since OPU tends to be used with LMUL=1
-    vlissqEntries = 6,
+    vliqEntries = 16,
+    vlissqEntries = 12,
     useOpu = true,
-    // useOpuColReadout = true
+    useOpuColReadout = true
   )
 
   def opuMxParams = mxParams.copy(
-    vliqEntries = 8,
-    vlissqEntries = 6,
+    vliqEntries = 16,
+    vlissqEntries = 12,
     useMxOPU = true,
     useOpu = true,
-    // useOpuColReadout = true
+    useOpuColReadout = true
   )
 
   // multiFMAParams:

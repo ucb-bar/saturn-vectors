@@ -57,25 +57,6 @@ class VMEV128D64ShuttleConfig extends Config(
   new shuttle.common.WithNShuttleCores(1) ++
   new chipyard.config.AbstractConfig)
 
-// VMEV128D64ShuttleConfig with deeper vector load queues, so the frontend can run
-// a whole tk=4 k-step (12 operand-row loads) ahead of the OPU: VMU load
-// instruction queue 8 -> 16, backend load issue queue 6 -> 12
-class VMEV128D64DeepQShuttleConfig extends Config(
-  new saturn.shuttle.WithShuttleVectorUnit(128, 64, VectorParams.opuParams.copy(vliqEntries = 16, vlissqEntries = 12)) ++
-  new chipyard.config.WithSystemBusWidth(64) ++
-  new shuttle.common.WithShuttleTileBeatBytes(8) ++
-  new shuttle.common.WithNShuttleCores(1) ++
-  new chipyard.config.AbstractConfig)
-
-// VMEV128D64ShuttleConfig plus the OPU's column readout pipe, so vme-directed's
-// and vme-m4-transpose's column-pattern sf.vtmv.v.t checks can pass
-class VMEV128D64ColShuttleConfig extends Config(
-  new saturn.shuttle.WithShuttleVectorUnit(128, 64, VectorParams.opuParams.copy(useOpuColReadout = true)) ++
-  new chipyard.config.WithSystemBusWidth(64) ++
-  new shuttle.common.WithShuttleTileBeatBytes(8) ++
-  new shuttle.common.WithNShuttleCores(1) ++
-  new chipyard.config.AbstractConfig)
-
 class VMEV256D128ShuttleConfig extends Config(
   new saturn.shuttle.WithShuttleVectorUnit(256, 128, VectorParams.opuParams) ++
   new chipyard.config.WithSystemBusWidth(128) ++
@@ -103,6 +84,31 @@ class VMEV512D128ShuttleConfig extends Config(
   new shuttle.common.WithShuttleTileBeatBytes(16) ++
   new shuttle.common.WithNShuttleCores(1) ++
   new chipyard.config.AbstractConfig)
+
+// The VLEN=512 configs plus a 256 KB TCM at 0x70000000, enough for the fused
+// GEMM benchmarks' A^T and B at K = 512 (vme-fused-gemm-transpose-dbuf built
+// with -DVME_TCM_BASE=0x70000000), so its operand loads stay out of the L2.
+class VMEV512D256TCMShuttleConfig extends Config(
+  new shuttle.common.WithTCM(size = 256L << 10) ++
+  new VMEV512D256ShuttleConfig)
+
+class VMEV512D128TCMShuttleConfig extends Config(
+  new shuttle.common.WithTCM(size = 256L << 10) ++
+  new VMEV512D128ShuttleConfig)
+
+// The same 256 KB TCM on the smaller configs (the benchmark sizes its operand
+// arrays for TE = 64, so it needs all 256 KB at any VLEN)
+class VMEV128D64TCMShuttleConfig extends Config(
+  new shuttle.common.WithTCM(size = 256L << 10) ++
+  new VMEV128D64ShuttleConfig)
+
+class VMEV256D128TCMShuttleConfig extends Config(
+  new shuttle.common.WithTCM(size = 256L << 10) ++
+  new VMEV256D128ShuttleConfig)
+
+class VMEV256D64TCMShuttleConfig extends Config(
+  new shuttle.common.WithTCM(size = 256L << 10) ++
+  new VMEV256D64ShuttleConfig)
 
 class VMEV1024D256ShuttleConfig extends Config(
   new saturn.shuttle.WithShuttleVectorUnit(1024, 256, VectorParams.opuParams) ++
