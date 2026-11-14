@@ -30,6 +30,17 @@ case class OPUParameters (
 //    R x R entries ("sub-tiles") of each of the 4 tiles.
 //  - Tile row r = sub*S + i*yDim + I, where S = DLEN/8 is the sub-tile edge,
 //    I the cluster row and i the cell row inside the cluster (columns alike).
+//
+// Dataflow: an output-stationary systolic array of clusters. Each op (one
+// sf.mm outer-product step, a zero, or a move) enters cluster (0,0) and is
+// applied by cluster (I,J) I+J cycles later: the op travels down cluster
+// column 0 and then right along each cluster row, row operands travel right
+// and column operands travel down, and both are skewed at the array edge to
+// meet it. Inside a cluster, operands are broadcast to its 4x4 cells. Every
+// cluster sees the same op sequence in issue order, so ops on the tiles are
+// ordered as in a broadcast array. Move-outs travel down (rows) or right
+// (columns) on the same wavefront and are de-skewed at the array edge, so
+// every readout leaves the array opuWaveDepth+1 cycles after entering it.
 trait HasOPUParams extends HasVectorParams { this: HasCoreParameters =>
   def regsPerTileReg = (vLen/dLen) * (vLen/dLen)
   def regsPerCell = regsPerTileReg * opuParams.nMrfRegs
@@ -44,6 +55,12 @@ trait HasOPUParams extends HasVectorParams { this: HasCoreParameters =>
 
   def subTileEdge = dLen / opuParams.aWidth
   def fp8MaccLatency = 2
+
+  // Cycles for an op to get from cluster (0,0) to the far corner of the array
+  def opuWaveDepth = (yDim - 1) + (xDim - 1)
+  // VRF pipe-write depth of a move-out, which is written opuWriteDepth+1
+  // cycles after issue
+  def opuWriteDepth = opuWaveDepth + 2
 }
 
 class OuterProductCell(implicit p: Parameters) extends CoreModule()(p) with HasOPUParams {
@@ -144,10 +161,48 @@ class OuterProductCell(implicit p: Parameters) extends CoreModule()(p) with HasO
   io.out := regs(io.mrf_idx)
 }
 
+// The op a cluster applies this cycle, passed on to the next cluster a cycle later
+class OuterProductOp(implicit p: Parameters) extends CoreBundle()(p) with HasOPUParams {
+  val mrf_idx = UInt(cellRegIdxBits.W)
+  // moves: (cell row, cell column) for row moves, (cell column, cell row) for column moves
+  val row_idx = UInt(log2Ceil(clusterYdim).W)
+  val col_idx = UInt(log2Ceil(clusterXdim).W)
+
+  val macc  = Bool()
+  val zero  = Bool()
+  val mvin  = Bool()
+  val mvout = Bool()
+  val col   = Bool() // move uses the column pattern
+
+  // operand formats
+  val signed_l = Bool()
+  val signed_t = Bool()
+  val fp8      = if (useMxOPU) Some(Bool()) else None
+  val e5m2_l   = if (useMxOPU) Some(Bool()) else None
+  val e5m2_t   = if (useMxOPU) Some(Bool()) else None
+  val rm       = if (useMxOPU) Some(UInt(3.W)) else None
+}
+
+// Operands and enables entering one edge of the array: one per cluster row
+// (left edge, travelling right) or per cluster column (top edge, travelling
+// down). For the column edge, read "column" for "row" and vice versa.
+class OuterProductEdge(n: Int, w: Int) extends Bundle {
+  val data    = Vec(n, UInt(w.W)) // one operand per cell row, or a 32-bit move-in element
+  val en      = Vec(n, Bool())    // sf.mm / sf.vtzero: tile row < tm
+  val mv_sel  = Bool()            // row moves: the tile row is in this cluster row
+  val mv_thru = Bool()            // row move-outs: the readout passes through this cluster row
+  val mv_en   = Bool()            // column moves: this cluster row's element is < vl
+}
+
 class OuterProductCluster(implicit p : Parameters) extends CoreModule()(p) with HasOPUParams {
   val io = IO(new Bundle{
-    val in_l      = Input(Vec(clusterYdim, UInt(opuParams.aWidth.W)))
-    val in_t      = Input(Vec(clusterXdim, UInt(opuParams.bWidth.W)))
+    // This cycle's op and operands, each registered on to the next cluster
+    val op      = Input(new OuterProductOp)
+    val op_out  = Output(new OuterProductOp)                                  // right and down
+    val row     = Input(new OuterProductEdge(clusterYdim, opuParams.aWidth))
+    val row_out = Output(new OuterProductEdge(clusterYdim, opuParams.aWidth)) // right
+    val col     = Input(new OuterProductEdge(clusterXdim, opuParams.bWidth))
+    val col_out = Output(new OuterProductEdge(clusterXdim, opuParams.bWidth)) // down
 
     // Vertical readout pipe (row moves) and horizontal readout pipe (column
     // moves, only wired up when useOpuColReadout is set)
@@ -155,110 +210,83 @@ class OuterProductCluster(implicit p : Parameters) extends CoreModule()(p) with 
     val out_pipe    = Output(UInt(opuParams.cWidth.W))
     val in_pipe_h   = if (useOpuColReadout) Some(Input(UInt(opuParams.cWidth.W))) else None
     val out_pipe_h  = if (useOpuColReadout) Some(Output(UInt(opuParams.cWidth.W))) else None
-
-    val mrf_idx = Input(UInt(cellRegIdxBits.W))
-    val row_idx = Input(UInt(log2Ceil(clusterYdim).W))
-    val col_idx = Input(UInt(log2Ceil(clusterXdim).W))
-
-    val macc    = Input(Bool())
-    val zero    = Input(Bool())
-    val shift   = Input(Bool())
-    val shift_h = Input(Bool())
-    val mvin     = Input(Bool()) // row move into this cluster row
-    val mvin_col = Input(Bool()) // column move into this cluster column
-    val row_en = Input(Vec(clusterYdim, Bool())) // tile row < tm
-    val col_en = Input(Vec(clusterXdim, Bool())) // tile col < tn
-    val mv_en_row = Input(Bool()) // row move: element for this cluster column is < vl
-    val mv_en_col = Input(Bool()) // column move: element for this cluster row is < vl
-
-    val signed_l = Input(Bool())
-    val signed_t = Input(Bool())
-    val fp8    = if (useMxOPU) Some(Input(Bool())) else None
-    val e5m2_l = if (useMxOPU) Some(Input(Bool())) else None
-    val e5m2_t = if (useMxOPU) Some(Input(Bool())) else None
-    val rm     = if (useMxOPU) Some(Input(UInt(3.W))) else None
   })
+
+  io.op_out  := RegNext(io.op)
+  io.row_out := RegNext(io.row)
+  io.col_out := RegNext(io.col)
+
+  val op = io.op
 
   // cells(i)(j): i = cell row, j = cell column
   val cells = Seq.fill(clusterYdim, clusterXdim)(Module(new OuterProductCell))
   val cell_outs = Wire(Vec(clusterYdim, Vec(clusterXdim, UInt(opuParams.cWidth.W))))
-  val pipe = Reg(UInt(opuParams.cWidth.W))
 
   for (i <- 0 until clusterYdim) {
     for (j <- 0 until clusterXdim) {
       val cell = cells(i)(j)
 
-      cell.io.in_l  := io.in_l(i)
-      cell.io.in_t  := io.in_t(j)
-      cell.io.mrf_idx := io.mrf_idx
-      cell.io.signed_l := io.signed_l
-      cell.io.signed_t := io.signed_t
+      cell.io.in_l  := io.row.data(i)
+      cell.io.in_t  := io.col.data(j)
+      cell.io.mrf_idx := op.mrf_idx
+      cell.io.signed_l := op.signed_l
+      cell.io.signed_t := op.signed_t
       if (useMxOPU) {
-        cell.io.fp8.get := io.fp8.get
-        cell.io.e5m2_l.get := io.e5m2_l.get
-        cell.io.e5m2_t.get := io.e5m2_t.get
-        cell.io.rm.get := io.rm.get
+        cell.io.fp8.get := op.fp8.get
+        cell.io.e5m2_l.get := op.e5m2_l.get
+        cell.io.e5m2_t.get := op.e5m2_t.get
+        cell.io.rm.get := op.rm.get
       }
-      val en = io.row_en(i) && io.col_en(j)
-      cell.io.macc := io.macc && en
-      cell.io.zero := io.zero && en
+      val en = io.row.en(i) && io.col.en(j)
+      cell.io.macc := op.macc && en
+      cell.io.zero := op.zero && en
       cell_outs(i)(j) := cell.io.out
 
-      // Row moves select cell (row_idx, col_idx); column moves select the
-      // transposed cell (col_idx, row_idx).
-      cell.io.mvin := (io.mvin     && i.U === io.row_idx && j.U === io.col_idx && io.mv_en_row) ||
-                      (io.mvin_col && j.U === io.row_idx && i.U === io.col_idx && io.mv_en_col)
-      cell.io.mvin_data := Mux(io.mvin_col, io.in_l.asUInt, io.in_t.asUInt)
+      // Row moves select cell (row_idx, col_idx) of the addressed cluster row;
+      // column moves the transposed cell (col_idx, row_idx) of the addressed
+      // cluster column.
+      cell.io.mvin := op.mvin && Mux(op.col,
+        io.col.mv_sel && io.row.mv_en && j.U === op.row_idx && i.U === op.col_idx,
+        io.row.mv_sel && io.col.mv_en && i.U === op.row_idx && j.U === op.col_idx)
+      cell.io.mvin_data := Mux(op.col, io.row.data.asUInt, io.col.data.asUInt)
     }
   }
 
-  pipe := Mux(io.shift,
-    io.in_pipe,
-    cell_outs(io.row_idx)(io.col_idx)
-  )
+  // The addressed cluster row loads its readout pipe, and the cluster rows
+  // below pass the readout down (column moves: across)
+  val pipe = Reg(UInt(opuParams.cWidth.W))
+  when (op.mvout && !op.col && (io.row.mv_sel || io.row.mv_thru)) {
+    pipe := Mux(io.row.mv_sel, cell_outs(op.row_idx)(op.col_idx), io.in_pipe)
+  }
   io.out_pipe := pipe
 
   if (useOpuColReadout) {
     val pipe_h = Reg(UInt(opuParams.cWidth.W))
-    pipe_h := Mux(io.shift_h,
-      io.in_pipe_h.get,
-      cell_outs(io.col_idx)(io.row_idx)
-    )
+    when (op.mvout && op.col && (io.col.mv_sel || io.col.mv_thru)) {
+      pipe_h := Mux(io.col.mv_sel, cell_outs(op.col_idx)(op.row_idx), io.in_pipe_h.get)
+    }
     io.out_pipe_h.get := pipe_h
   }
 }
 
 class OuterProductControl(implicit p: Parameters) extends CoreBundle()(p) with HasOPUParams {
   val clock_enable = Bool()
+  val op = new OuterProductOp
 
-  val in_l      = Vec(yDim, Vec(clusterYdim, UInt(opuParams.aWidth.W)))
-  val in_t      = Vec(xDim, Vec(clusterXdim, UInt(opuParams.bWidth.W)))
+  // moves: cluster row (row moves) or cluster column (column moves) holding
+  // the tile row/column
+  val move_idx = UInt(log2Ceil(yDim).W)
 
-  // same values broadcast horizontally (one per cluster row)
-  val mrf_idx    = Vec(yDim, UInt(cellRegIdxBits.W))
-  val row_idx    = Vec(yDim, UInt(log2Ceil(clusterYdim).W))
-  val col_idx    = Vec(yDim, UInt(log2Ceil(clusterXdim).W))
-  val macc       = Vec(yDim, Bool())
-  val zero       = Vec(yDim, Bool())
-  val shift      = Vec(yDim, Bool())
-  val mvin       = Vec(yDim, Bool())
-  val row_en     = Vec(yDim, Vec(clusterYdim, Bool()))
+  // per cluster row, entering the left edge of the array
+  val in_l   = Vec(yDim, Vec(clusterYdim, UInt(opuParams.aWidth.W)))
+  val row_en = Vec(yDim, Vec(clusterYdim, Bool())) // tile row < tm
 
-  // same values broadcast vertically (one per cluster column)
-  val mvin_col   = Vec(xDim, Bool())
-  val shift_h    = Vec(xDim, Bool())
-  val col_en     = Vec(xDim, Vec(clusterXdim, Bool()))
+  // per cluster column, entering the top edge of the array
+  val in_t   = Vec(xDim, Vec(clusterXdim, UInt(opuParams.bWidth.W)))
+  val col_en = Vec(xDim, Vec(clusterXdim, Bool())) // tile col < tn
 
   // per element position in a DLEN-bit group of 32-bit elements
-  val mv_en      = Vec(xDim, Bool())
-
-  // operand formats (whole array)
-  val signed_l   = Bool()
-  val signed_t   = Bool()
-  val fp8        = if (useMxOPU) Some(Bool()) else None
-  val e5m2_l     = if (useMxOPU) Some(Bool()) else None
-  val e5m2_t     = if (useMxOPU) Some(Bool()) else None
-  val rm         = if (useMxOPU) Some(UInt(3.W)) else None
+  val mv_en  = Vec(xDim, Bool())
 }
 
 
@@ -266,71 +294,77 @@ class OuterProductUnit(implicit p: Parameters) extends CoreModule()(p) with HasO
   require(xDim == yDim && clusterXdim == clusterYdim, "OPU array must be square")
 
   val io = IO(new Bundle {
-    val op = Input(new OuterProductControl)
-    val out = Output(Vec(xDim, UInt(opuParams.cWidth.W))) // row readout, one element per cluster column
+    val ctrl = Input(new OuterProductControl)
+    // row readout, one element per cluster column
+    val out = Output(Vec(xDim, UInt(opuParams.cWidth.W)))
     // column readout, one element per cluster row
     val out_col = if (useOpuColReadout) Some(Output(Vec(yDim, UInt(opuParams.cWidth.W)))) else None
     val YOU_SHALL_PASS = Output(Bool())
   })
 
   // clock gating
-  val gated_clock = ClockGate(clock, io.op.clock_enable, "opu_clock_gate")
+  val gated_clock = ClockGate(clock, io.ctrl.clock_enable, "opu_clock_gate")
 
   // Force OuterProductUnit to have logic to be syn-mappable
-  io.YOU_SHALL_PASS := io.op.macc(0) & io.op.macc(0) | io.op.shift(0)
+  io.YOU_SHALL_PASS := io.ctrl.op.macc & io.ctrl.op.macc | io.ctrl.op.mvout
   dontTouch(io.YOU_SHALL_PASS)
 
-  val clusters = Seq.fill(yDim, xDim)(withClock(gated_clock) { Module(new OuterProductCluster) })
-
+  // Operands entering the array edges. Move selects are decoded here, so
+  // clusters don't need to know their position.
+  val row_in = Wire(Vec(yDim, new OuterProductEdge(clusterYdim, opuParams.aWidth)))
+  val col_in = Wire(Vec(xDim, new OuterProductEdge(clusterXdim, opuParams.bWidth)))
   for (i <- 0 until yDim) {
-    for (j <- 0 until xDim) {
-      val cluster = clusters(i)(j)
-      // column broadcast signals
-      cluster.io.in_t      := io.op.in_t(j)
-      cluster.io.mvin_col  := io.op.mvin_col(j)
-      cluster.io.shift_h   := io.op.shift_h(j)
-      cluster.io.col_en    := io.op.col_en(j)
-      cluster.io.mv_en_row := io.op.mv_en(j)
-      // row broadcast signals
-      cluster.io.in_l      := io.op.in_l(i)
-      cluster.io.mrf_idx   := io.op.mrf_idx(i)
-      cluster.io.row_idx   := io.op.row_idx(i)
-      cluster.io.col_idx   := io.op.col_idx(i)
-      cluster.io.macc      := io.op.macc(i)
-      cluster.io.zero      := io.op.zero(i)
-      cluster.io.shift     := io.op.shift(i)
-      cluster.io.mvin      := io.op.mvin(i)
-      cluster.io.row_en    := io.op.row_en(i)
-      cluster.io.mv_en_col := io.op.mv_en(i)
-      // whole-array signals
-      cluster.io.signed_l := io.op.signed_l
-      cluster.io.signed_t := io.op.signed_t
-      if (useMxOPU) {
-        cluster.io.fp8.get    := io.op.fp8.get
-        cluster.io.e5m2_l.get := io.op.e5m2_l.get
-        cluster.io.e5m2_t.get := io.op.e5m2_t.get
-        cluster.io.rm.get     := io.op.rm.get
-      }
-    }
+    row_in(i).data    := io.ctrl.in_l(i)
+    row_in(i).en      := io.ctrl.row_en(i)
+    row_in(i).mv_sel  := !io.ctrl.op.col && io.ctrl.move_idx === i.U
+    row_in(i).mv_thru := !io.ctrl.op.col && io.ctrl.move_idx < i.U
+    row_in(i).mv_en   := io.ctrl.mv_en(i)
   }
-
-  // vertical readout chain (row moves)
   for (j <- 0 until xDim) {
-    clusters(0)(j).io.in_pipe := 0.U
-    for (i <- 1 until yDim) {
-      clusters(i)(j).io.in_pipe := clusters(i-1)(j).io.out_pipe
-    }
-    io.out(j) := clusters(yDim-1)(j).io.out_pipe
-  }
-  // horizontal readout chain (column moves)
-  if (useOpuColReadout) {
-    for (i <- 0 until yDim) {
-      clusters(i)(0).io.in_pipe_h.get := 0.U
-      for (j <- 1 until xDim) {
-        clusters(i)(j).io.in_pipe_h.get := clusters(i)(j-1).io.out_pipe_h.get
-      }
-      io.out_col.get(i) := clusters(i)(xDim-1).io.out_pipe_h.get
-    }
+    col_in(j).data    := io.ctrl.in_t(j)
+    col_in(j).en      := io.ctrl.col_en(j)
+    col_in(j).mv_sel  := io.ctrl.op.col && io.ctrl.move_idx === j.U
+    col_in(j).mv_thru := io.ctrl.op.col && io.ctrl.move_idx < j.U
+    col_in(j).mv_en   := io.ctrl.mv_en(j)
   }
 
+  withClock(gated_clock) {
+    val clusters = Seq.fill(yDim, xDim)(Module(new OuterProductCluster))
+
+    for (i <- 0 until yDim) {
+      for (j <- 0 until xDim) {
+        val cluster = clusters(i)(j)
+        // The op enters cluster (0,0), travels down cluster column 0 and then
+        // right along each cluster row, reaching cluster (i,j) i+j cycles later
+        cluster.io.op := (if (j > 0) clusters(i)(j-1).io.op_out
+                          else if (i > 0) clusters(i-1)(0).io.op_out
+                          else io.ctrl.op)
+        // Row operands enter cluster row i i cycles late, column operands
+        // cluster column j j cycles late, to meet the op
+        cluster.io.row := (if (j > 0) clusters(i)(j-1).io.row_out else ShiftRegister(row_in(i), i))
+        cluster.io.col := (if (i > 0) clusters(i-1)(j).io.col_out else ShiftRegister(col_in(j), j))
+      }
+    }
+
+    // vertical readout chain (row moves). Element j of a readout leaves the
+    // bottom cluster row j cycles after element 0, so it is de-skewed to leave
+    // the array with the last element.
+    for (j <- 0 until xDim) {
+      clusters(0)(j).io.in_pipe := 0.U
+      for (i <- 1 until yDim) {
+        clusters(i)(j).io.in_pipe := clusters(i-1)(j).io.out_pipe
+      }
+      io.out(j) := ShiftRegister(clusters(yDim-1)(j).io.out_pipe, xDim-1-j)
+    }
+    // horizontal readout chain (column moves), likewise de-skewed
+    if (useOpuColReadout) {
+      for (i <- 0 until yDim) {
+        clusters(i)(0).io.in_pipe_h.get := 0.U
+        for (j <- 1 until xDim) {
+          clusters(i)(j).io.in_pipe_h.get := clusters(i)(j-1).io.out_pipe_h.get
+        }
+        io.out_col.get(i) := ShiftRegister(clusters(i)(xDim-1).io.out_pipe_h.get, yDim-1-i)
+      }
+    }
+  }
 }

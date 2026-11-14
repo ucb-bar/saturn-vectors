@@ -16,7 +16,7 @@ class OuterProductSequencerIO(implicit p: Parameters) extends SequencerIO(new Ou
   val rvs1 = Decoupled(new VectorReadReq)
   val rvs2 = Decoupled(new VectorReadReq)
 
-  val pipe_write_req = new VectorPipeWriteReqIO(yDim+2)
+  val pipe_write_req = new VectorPipeWriteReqIO(opuWriteDepth+1)
 
   val tail = Output(Bool())
   val write = Output(Valid(UInt(log2Ceil(egsTotal).W)))
@@ -24,6 +24,13 @@ class OuterProductSequencerIO(implicit p: Parameters) extends SequencerIO(new Ou
   val write_reg_enable = Output(Bool())
   val write_col = Output(Bool()) // the readout captured at write_reg_enable came from the column pipe
   val wsboard = Output(UInt(egsTotal.W))
+}
+
+// A move-out crossing the array
+class OuterProductMoveOut(implicit p: Parameters) extends CoreBundle()(p) with HasOPUParams {
+  val eg   = UInt(log2Ceil(egsTotal).W)
+  val mask = UInt(xDim.W) // vl enable per 32-bit element
+  val col  = Bool()       // read out through the column pipe
 }
 
 /** Sequences the Xsfmm v0.6.6 subset (RISC-V VME stand-in) onto the outer-product array.
@@ -211,23 +218,16 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
     fp8_hist_valid =/= 0.U)
 
   // ----------------------------------------------------------------------
-  // Move readout. Items travel down the vertical pipe (rows) or across the
-  // horizontal pipe (columns); both take (yDim + 1 - position) cycles.
-  val row_move_cluster = tss_idx(log2Ceil(yDim)-1, 0)            // tile row -> cluster row
-  val col_move_cluster = tss_idx(log2Ceil(xDim)-1, 0)            // tile col -> cluster column
-  val move_cluster = Mux(col, col_move_cluster, row_move_cluster)
-  val move_latency = ((yDim+1).U - move_cluster)
-
-  // this avoids write-structural-conflicts from the OPU
-  val exu_scheduler = Module(new PipeScheduler(1, yDim+2))
-  exu_scheduler.io.reqs(0).request := valid && do_mvout
-  exu_scheduler.io.reqs(0).fire := io.iss.fire
-  exu_scheduler.io.reqs(0).depth := move_latency
+  // Move readout. A move-out crosses the systolic array on the same wavefront
+  // as every other op and is de-skewed at its edge, so whichever tile row or
+  // column it reads, it is written opuWriteDepth+1 cycles after issue, and
+  // move-outs can't collide with each other.
+  val move_cluster = tss_idx(log2Ceil(yDim)-1, 0) // tile row (column) -> cluster row (column)
 
   // this avoids write-structural-hazards on bank ports with other FUs (maybe)
-  io.pipe_write_req.request := valid && do_mvout && exu_scheduler.io.reqs(0).available
+  io.pipe_write_req.request := valid && do_mvout
   io.pipe_write_req.bank_sel := (if (vrfBankBits == 0) 1.U else UIntToOH(wvd_eg(vrfBankBits-1,0)))
-  io.pipe_write_req.pipe_depth := move_latency
+  io.pipe_write_req.pipe_depth := opuWriteDepth.U
   io.pipe_write_req.oldest := oldest
   io.pipe_write_req.fire := io.iss.fire
 
@@ -236,8 +236,7 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
     !fp8_conflict &&
     !(renv1 && !io.rvs1.ready) &&
     !(renv2 && !io.rvs2.ready) &&
-    !(do_mvout && !io.pipe_write_req.available) &&
-    !(do_mvout && !exu_scheduler.io.reqs(0).available)
+    !(do_mvout && !io.pipe_write_req.available)
   )
 
   io.iss.valid := iss_valid
@@ -265,13 +264,19 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
     Cat(tile, subBits(row_idx), subBits(col_idx)),
     Cat(tile, move_row_sub, move_col_sub))
 
-  io.iss.bits.mrf_idx.foreach(_ := Mux(fire, mrf_idx, 0.U))
+  val op = io.iss.bits.op
+  op.mrf_idx := Mux(fire, mrf_idx, 0.U)
   // Row move: (cell row, cell col) = (scalar, iteration). Column move: row_idx
   // carries the scalar cell column and col_idx the iteration cell row.
-  io.iss.bits.row_idx.foreach(_ := Mux(fire, scalar_cell, 0.U))
-  io.iss.bits.col_idx.foreach(_ := Mux(fire, iter_cell, 0.U))
-  io.iss.bits.macc.foreach(_ := do_mm)
-  io.iss.bits.zero.foreach(_ := do_zero)
+  op.row_idx := Mux(fire, scalar_cell, 0.U)
+  op.col_idx := Mux(fire, iter_cell, 0.U)
+  op.macc := do_mm
+  op.zero := do_zero
+  op.mvin := do_mvin
+  op.mvout := fire && do_mvout
+  op.col := col
+  // the move's cluster row (row moves) or cluster column (column moves)
+  io.iss.bits.move_idx := move_cluster
 
   // tm/tn write enables for sf.mm and sf.vtzero
   val tm = inst.vconfig.vtype.tm
@@ -291,75 +296,52 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
     io.iss.bits.mv_en(k) := ((col_idx << log2Ceil(xDim)) +& k.U) < tn
   }
 
-  io.iss.bits.signed_l := signed_l
-  io.iss.bits.signed_t := signed_t
+  op.signed_l := signed_l
+  op.signed_t := signed_t
   if (vParams.useMxOPU) {
-    io.iss.bits.fp8.get := mm_fp8
-    io.iss.bits.e5m2_l.get := e5m2_l
-    io.iss.bits.e5m2_t.get := e5m2_t
-    io.iss.bits.rm.get := inst.rm
-  }
-
-  // a row move-in only enables the addressed cluster row; a column move-in the addressed cluster column
-  for (i <- 0 until yDim) {
-    io.iss.bits.mvin(i) := do_mvin && !col && row_move_cluster === i.U
-  }
-  for (j <- 0 until xDim) {
-    io.iss.bits.mvin_col(j) := do_mvin && col && col_move_cluster === j.U
+    op.fp8.get := mm_fp8
+    op.e5m2_l.get := e5m2_l
+    op.e5m2_t.get := e5m2_t
+    op.rm.get := inst.rm
   }
 
   // ----------------------------------------------------------------------
-  // Readout tracking: mvout_pipe(p) holds the destination of the item at pipe position p
-  val mvout_pipe = Reg(Vec(yDim+2, UInt(log2Ceil(egsTotal).W)))
-  val mvout_col_pipe = Reg(Vec(yDim+2, Bool()))
-  val mvout_mask_pipe = Reg(Vec(yDim+2, UInt(xDim.W)))
-  val mvout_valids = RegInit(0.U((yDim+2).W))
-  mvout_valids := (mvout_valids << 1) | ((fire && do_mvout) << move_cluster)
+  // Readout tracking: the Backend captures a move-out's element group as it
+  // leaves the array, opuWriteDepth cycles after issue, and writes it a cycle
+  // later
+  val mvout_iss = Wire(new OuterProductMoveOut)
+  mvout_iss.eg := wvd_eg
+  mvout_iss.mask := io.iss.bits.mv_en.asUInt
+  mvout_iss.col := col
+  val mvout_capture = Pipe(fire && do_mvout, mvout_iss, opuWriteDepth)
+  val mvout_write = Pipe(mvout_capture)
 
-  io.iss.bits.shift.foreach(_ := false.B)
-  io.iss.bits.shift_h.foreach(_ := false.B)
-  for (i <- 1 until yDim) {
-    when (mvout_valids(i-1)) {
-      mvout_pipe(i) := mvout_pipe(i-1)
-      mvout_col_pipe(i) := mvout_col_pipe(i-1)
-      mvout_mask_pipe(i) := mvout_mask_pipe(i-1)
-    }
-    io.iss.bits.shift(i) := mvout_valids(i-1) && !mvout_col_pipe(i-1)
-    io.iss.bits.shift_h(i) := mvout_valids(i-1) && mvout_col_pipe(i-1)
-  }
-
-  for (i <- 0 until yDim) {
-    when (fire && do_mvout && i.U === move_cluster) {
-      mvout_pipe(i) := wvd_eg
-      mvout_col_pipe(i) := col
-      mvout_mask_pipe(i) := io.iss.bits.mv_en.asUInt
-    }
-  }
-
-  for (i <- yDim until yDim+2) {
-    when (mvout_valids(i-1)) {
-      mvout_pipe(i) := mvout_pipe(i-1)
-      mvout_col_pipe(i) := mvout_col_pipe(i-1)
-      mvout_mask_pipe(i) := mvout_mask_pipe(i-1)
-    }
-  }
-  // When it leave the mvout pipe, then we do the write
-  io.write.valid := mvout_valids(yDim+1)
-  io.write.bits := mvout_pipe(yDim+1)
-  io.write_mask := FillInterleaved(opuParams.cWidth, mvout_mask_pipe(yDim+1))
-  io.write_reg_enable := mvout_valids(yDim)
-  io.write_col := mvout_col_pipe(yDim)
+  io.write_reg_enable := mvout_capture.valid
+  io.write_col := mvout_capture.bits.col
+  io.write.valid := mvout_write.valid
+  io.write.bits := mvout_write.bits.eg
+  io.write_mask := FillInterleaved(opuParams.cWidth, mvout_write.bits.mask)
 
   // clear the wsboard when we do a write
-  wsboard_clear := (mvout_valids(yDim+1) << mvout_pipe(yDim+1))
+  wsboard_clear := Mux(mvout_write.valid, UIntToOH(mvout_write.bits.eg), 0.U)
 
   // FP8 in-flight history
   fp8_hist_valid := (fp8_hist_valid << 1) | (do_mm && mm_fp8)
   fp8_hist_entry(0) := mm_entry
   for (i <- 1 until fp8MaccLatency) { fp8_hist_entry(i) := fp8_hist_entry(i-1) }
 
-  // keep the array clocked while readouts or FP8 accumulations are in flight
-  io.iss.bits.clock_enable := valid || mvout_valids =/= 0.U || fp8_hist_valid =/= 0.U
+  // The array is clock gated: keep it clocked from an issue until the op has
+  // crossed the array and any FP8 accumulate it started has landed. The
+  // counter starts full, so the array is also clocked through reset, which
+  // flushes the ops held in its registers.
+  val drain_cycles = opuWaveDepth + (if (vParams.useMxOPU) fp8MaccLatency else 0)
+  val drain = RegInit(drain_cycles.U(log2Ceil(drain_cycles+1).W))
+  when (fire) {
+    drain := drain_cycles.U
+  } .elsewhen (drain =/= 0.U) {
+    drain := drain - 1.U
+  }
+  io.iss.bits.clock_enable := fire || drain =/= 0.U
 
   // update counters and release operands (not on the tail, where a new
   // instruction may be dispatched in the same cycle)

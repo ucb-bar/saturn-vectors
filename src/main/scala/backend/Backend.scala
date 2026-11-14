@@ -59,7 +59,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   val vxus = xissParams.map(_.seqs.map(s => Module(new ExecutionUnit(s.fus, s.name)).suggestName(s"vxu${s.name}")))
   val flat_vxus = vxus.flatten
   val vopu = Option.when(useOpu) { Module(new OuterProductUnit) }
-  val maxPipeDepth = (flat_vxus.map(_.maxPipeDepth) ++ vopu.map(_.yDim + 2)).max
+  val maxPipeDepth = (flat_vxus.map(_.maxPipeDepth) ++ vopu.map(_.opuWriteDepth + 1)).max
 
 
   val vls = Module(new LoadSequencer)
@@ -379,21 +379,22 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     val vopu_ctrl_reg = Reg(new OuterProductControl)
     vopu_ctrl_reg := vos.get.io.iss.bits
     when (vos.get.io.iss.valid) {
+      val iss_op = vos.get.io.iss.bits.op
       // sf.vtmv.t.v: source vector group is vs2; one 32-bit element per cluster column (row)
       // or cluster row (column)
-      when (vos.get.io.iss.bits.mvin.orR) {
+      when (iss_op.mvin && !iss_op.col) {
         vopu_ctrl_reg.in_t := vrf.io.vxs(flat_vxs.size).rvs2.resp.asTypeOf(
           Vec(vopu.xDim, Vec(vopu.clusterXdim, UInt(opuParams.bWidth.W)))
         )
       }
-      when (vos.get.io.iss.bits.mvin_col.orR) {
+      when (iss_op.mvin && iss_op.col) {
         vopu_ctrl_reg.in_l := vrf.io.vxs(flat_vxs.size).rvs2.resp.asTypeOf(
           Vec(vopu.yDim, Vec(vopu.clusterYdim, UInt(opuParams.aWidth.W)))
         )
       }
 
       // sf.mm: A = vs2 feeds the rows, B = vs1 feeds the columns
-      when (vos.get.io.iss.bits.macc.head) {
+      when (iss_op.macc) {
         val elems_l = vrf.io.vxs(flat_vxs.size).rvs2.resp.asTypeOf(
           Vec(vopu.yDim * vopu.clusterYdim, UInt(opuParams.aWidth.W))
         )
@@ -413,7 +414,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
       }
     }
 
-    vopu.io.op := vopu_ctrl_reg
+    vopu.io.ctrl := vopu_ctrl_reg
   }
 
 
