@@ -47,6 +47,7 @@ bmarks = \
 	vec-igemm \
 	vec-jacobi2d \
 	vec-log \
+	vec-mem-order \
 	vec-mixed_width_mask \
 	vec-pathfinder \
 	vec-roi-align \

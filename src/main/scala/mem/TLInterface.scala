@@ -11,9 +11,9 @@ import freechips.rocketchip.diplomacy._
 
 import saturn.common._
 
-class TLInterface(tagBits: Int)(implicit p: Parameters) extends LazyModule()(p) with HasCoreParameters {
+class TLInterface(tagBits: Int, kind: String = "Load")(implicit p: Parameters) extends LazyModule()(p) with HasCoreParameters {
   val node = TLClientNode(Seq(TLMasterPortParameters.v1(Seq(TLMasterParameters.v1(
-    name      = s"Core ${tileId} Vector Load",
+    name      = s"Core ${tileId} Vector $kind",
     sourceId  = IdRange(0, 1 << tagBits)
   )))))
   override lazy val module = new Impl
@@ -55,21 +55,36 @@ class TLInterface(tagBits: Int)(implicit p: Parameters) extends LazyModule()(p) 
     io.resp.valid := out.d.valid
     io.resp.bits.data := out.d.bits.data
     io.resp.bits.tag := out.d.bits.source
+
+    // +opu_trace=1: this port's TileLink traffic per cycle -- a request beat
+    // offered (a_v) and taken (a_r), a response beat (d_v), requests in flight
+    val trace = PlusArg("opu_trace", docstring = "Print per-cycle OPU sequencer and dispatch stall reasons") =/= 0.U
+    val trace_cycle = RegInit(0.U(64.W))
+    trace_cycle := trace_cycle + 1.U
+    when (trace && (out.a.valid || out.d.valid || inflights =/= 0.U)) {
+      printf(s"MEM: c=%d port=$kind a_v=%d a_r=%d d_v=%d infl=%d\n",
+        trace_cycle, out.a.valid, out.a.ready, out.d.valid, inflights)
+    }
   }
 }
 
 
 class TLSplitInterface(implicit p: Parameters) extends LazyModule()(p) with HasCoreParameters with HasVectorParams {
 
-  val reader = LazyModule(new TLInterface(dmemTagBits))
-  val writer = LazyModule(new TLInterface(dmemTagBits))
+  val reader = LazyModule(new TLInterface(dmemTagBits, "Load"))
+  val writer = LazyModule(new TLInterface(dmemTagBits, "Store"))
 
-  val arb = LazyModule(new TLXbar)
-  def node = TLWidthWidget(mLenB) := arb.node
-  def edge = arb.node.edges.out(0)
-
-  arb.node := reader.node
-  arb.node := writer.node
+  // The reader and writer merged by a crossbar onto one edge, or (tlSplitPorts)
+  // on edges of their own, for the tile's crossbar to route independently
+  val arb = Option.when(!vParams.tlSplitPorts)(LazyModule(new TLXbar))
+  arb.foreach { arb =>
+    arb.node := reader.node
+    arb.node := writer.node
+  }
+  def tlNodes: Seq[TLOutwardNode] = arb.map(a => Seq[TLOutwardNode](TLWidthWidget(mLenB) := a.node))
+    .getOrElse(Seq(reader.node, writer.node))
+  // for the frontend's address checks: either edge reaches the same managers
+  def edge = arb.map(_.node.edges.out(0)).getOrElse(reader.node.edges.out(0))
 
   override lazy val module = new Impl
   class Impl extends LazyModuleImp(this) {

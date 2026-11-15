@@ -127,6 +127,31 @@ class VMEV128D64RIQShuttleConfig extends Config(
   new shuttle.common.WithNShuttleCores(1) ++
   new chipyard.config.AbstractConfig)
 
+// The vector memory path with operands in the TCM (-DVME_TCM_BASE builds) and C
+// in the L2: with the readout issue queue (RIQ), and with tlSplitPorts, which gives
+// the vector unit's loads and stores their own TileLink edges, so loads from the
+// TCM no longer share a channel with the stores going out to the L2
+class VMEV256D64TCMRIQShuttleConfig extends Config(
+  new shuttle.common.WithTCM(size = 256L << 10) ++
+  new VMEV256D64RIQShuttleConfig)
+
+class VMEV256D64TCMSplitShuttleConfig extends Config(
+  new shuttle.common.WithTCM(size = 256L << 10) ++
+  new saturn.shuttle.WithShuttleVectorUnit(256, 64, VectorParams.opuParams.copy(tlSplitPorts = true)) ++
+  new chipyard.config.WithSystemBusWidth(64) ++
+  new shuttle.common.WithShuttleTileBeatBytes(8) ++
+  new shuttle.common.WithNShuttleCores(1) ++
+  new chipyard.config.AbstractConfig)
+
+class VMEV256D64TCMSplitRIQShuttleConfig extends Config(
+  new shuttle.common.WithTCM(size = 256L << 10) ++
+  new saturn.shuttle.WithShuttleVectorUnit(256, 64,
+    VectorParams.opuParams.copy(tlSplitPorts = true, opuReadoutIssqEntries = 8)) ++
+  new chipyard.config.WithSystemBusWidth(64) ++
+  new shuttle.common.WithShuttleTileBeatBytes(8) ++
+  new shuttle.common.WithNShuttleCores(1) ++
+  new chipyard.config.AbstractConfig)
+
 class VMEV1024D256ShuttleConfig extends Config(
   new saturn.shuttle.WithShuttleVectorUnit(1024, 256, VectorParams.opuParams) ++
   new chipyard.config.WithSystemBusWidth(256) ++

@@ -23,7 +23,7 @@ class SaturnShuttleUnit(implicit p: Parameters) extends ShuttleVectorUnit()(p) w
   }
 
   val tl_if = LazyModule(new TLSplitInterface)
-  atlNode := TLBuffer(vParams.tlBuffer) := TLWidthWidget(mLenB) := tl_if.node
+  tl_if.tlNodes.foreach { n => atlNode := TLBuffer(vParams.tlBuffer) := TLWidthWidget(mLenB) := n }
 
   val sg_if = sgNode.map { n =>
     val sg_if = LazyModule(new SGTLInterface)

@@ -396,6 +396,11 @@ case class VectorParams(
   issStructure: VectorIssueStructure = VectorIssueStructure.Unified,
 
   tlBuffer: BufferParams = BufferParams.default,
+  // Loads and stores leave the vector unit on separate TileLink edges rather than
+  // merged by a crossbar onto one, so the tile can serve them in the same cycle
+  // when they go to different places (e.g. operand loads from the TCM while the
+  // stores go out to the L2)
+  tlSplitPorts: Boolean = false,
 
   // Add OPU to design
   useOpu : Boolean = false,
