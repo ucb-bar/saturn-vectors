@@ -110,6 +110,23 @@ class VMEV256D64TCMShuttleConfig extends Config(
   new shuttle.common.WithTCM(size = 256L << 10) ++
   new VMEV256D64ShuttleConfig)
 
+// The OPU readout sequencer with an 8-entry issue queue of its own
+// (opuReadoutIssqEntries), so sf.vtmv.v.t and sf.mm no longer wait behind each
+// other in the int issue queue
+class VMEV256D64RIQShuttleConfig extends Config(
+  new saturn.shuttle.WithShuttleVectorUnit(256, 64, VectorParams.opuParams.copy(opuReadoutIssqEntries = 8)) ++
+  new chipyard.config.WithSystemBusWidth(64) ++
+  new shuttle.common.WithShuttleTileBeatBytes(8) ++
+  new shuttle.common.WithNShuttleCores(1) ++
+  new chipyard.config.AbstractConfig)
+
+class VMEV128D64RIQShuttleConfig extends Config(
+  new saturn.shuttle.WithShuttleVectorUnit(128, 64, VectorParams.opuParams.copy(opuReadoutIssqEntries = 8)) ++
+  new chipyard.config.WithSystemBusWidth(64) ++
+  new shuttle.common.WithShuttleTileBeatBytes(8) ++
+  new shuttle.common.WithNShuttleCores(1) ++
+  new chipyard.config.AbstractConfig)
+
 class VMEV1024D256ShuttleConfig extends Config(
   new saturn.shuttle.WithShuttleVectorUnit(1024, 256, VectorParams.opuParams) ++
   new chipyard.config.WithSystemBusWidth(256) ++

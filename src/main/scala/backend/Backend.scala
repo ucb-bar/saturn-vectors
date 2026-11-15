@@ -55,6 +55,10 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   val vsissq = Module(new IssueQueue(vParams.vsissqEntries, 1))
   val vpissq = Module(new IssueQueue(vParams.vpissqEntries, 2)) // permute/reduction
   val vxissqs = xissParams.map(q => Module(new IssueQueue(q.depth, q.seqs.size + 2)).suggestName(s"vxissq_${q.name}")) // +2 hack for the opu sequencers
+  // sf.vtmv.v.t's own issue queue, if configured (else it shares the int issue queue)
+  val vorissq = Option.when(useOpu && vParams.opuReadoutIssqEntries > 0) {
+    Module(new IssueQueue(vParams.opuReadoutIssqEntries, 1)).suggestName("vorissq")
+  }
 
   val vxus = xissParams.map(_.seqs.map(s => Module(new ExecutionUnit(s.fus, s.name)).suggestName(s"vxu${s.name}")))
   val flat_vxus = vxus.flatten
@@ -75,7 +79,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   val vps = Module(new SpecialSequencer(all_supported_insns))
 
   val allSeqs = Seq(vls, vss, vps) ++ vxs.flatten ++ vos ++ vors
-  val allIssQs = Seq(vlissq, vsissq, vpissq) ++ vxissqs
+  val allIssQs = Seq(vlissq, vsissq, vpissq) ++ vxissqs ++ vorissq
 
   val flat_vxs = vxs.flatten
   require(flat_vxs.size == flat_vxus.size)
@@ -103,9 +107,9 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     IssueGroup(vsissq, Seq(vss)),
     IssueGroup(vpissq, Seq(vps)),
   ) ++ (vxissqs.zip(vxs).zipWithIndex.map { case ((q, seqs), i) =>
-    val s = if (i == 0 && useOpu) (seqs ++ vos ++ vors) else seqs
+    val s = if (i == 0 && useOpu) (seqs ++ vos ++ (if (vorissq.isDefined) Nil else vors)) else seqs
     IssueGroup(q, s)
-  })
+  }) ++ vorissq.map(q => IssueGroup(q, vors.toSeq))
 
   // ======================================
   // Set inputs to each issq/sequencer pair
@@ -153,8 +157,8 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   vpissq.io.enq.bits.wide_vd := dis_ctrl.bool(Wide2VD) && !vdq.io.deq.bits.vmu
   vpissq.io.enq.bits.rs1_is_rs2 := !vdq.io.deq.bits.vmu && (vdq.io.deq.bits.opif6 === OPIFunct6.rgather || (vdq.io.deq.bits.funct3 === OPIVV && vdq.io.deq.bits.opif6 === OPIFunct6.rgatherei16))
 
-  // Execute sequencers
-  vxissqs.foreach { vxissq =>
+  // Execute sequencers (and the OPU readout's)
+  (vxissqs ++ vorissq).foreach { vxissq =>
     vxissq.io.enq.bits.wide_vd := dis_ctrl.bool(Wide2VD)
     vxissq.io.enq.bits.wide_vs2 := dis_ctrl.bool(Wide2VS2)
     vxissq.io.enq.bits.writes_mask := dis_ctrl.bool(WritesAsMask)
@@ -269,10 +273,27 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   }
 
   // MRF (tile) hazards between the two OPU sequencers: a readout waits for
-  // older writes to its tile, and an opacc/zero/move-in for older readouts of it
+  // older writes to its tile, and an opacc/zero/move-in for older readouts of it.
+  // With the readout issue queue, either can also reach its sequencer ahead of an
+  // older instruction still waiting in the other's issue queue, so those count too.
   for (vos <- vos; vors <- vors) {
-    vos.io.older_mrf_reads := Mux(vatOlder(vors.io.vat, vos.io.vat), vors.io.mrf_rintent, 0.U)
-    vors.io.older_mrf_writes := vos.io.mrf_inflight |
+    def tileOH(tile: UInt) = UIntToOH(tile, opuParams.nMrfRegs)
+    val (queued_mrf_writes, queued_mrf_reads) = vorissq.map { vorissq =>
+      val vos_seq = xissParams.head.seqs.size // vos's bit of the int issue queue's seq mask
+      val writes = vxissqs.head.io.peek.map { e =>
+        // sf.mm/sf.vtzero name the tile in rd[4:3], sf.vtmv.t.v in TSS[30:29]
+        val mvin = new VectorDecoder(e.bits, vos.opu_insns, Seq(OPUKind)).uint(OPUKind) === OPUKinds.MV_T_V.U
+        val tile = Mux(mvin, e.bits.rs1_data(30, 29), e.bits.rd(4, 3))
+        Mux(e.valid && e.bits.seq(vos_seq) && vatOlder(e.bits.vat, vors.io.vat), tileOH(tile), 0.U)
+      }.foldLeft(0.U)(_|_)
+      val reads = vorissq.io.peek.map { e =>
+        Mux(e.valid && vatOlder(e.bits.vat, vos.io.vat), tileOH(e.bits.rs1_data(30, 29)), 0.U)
+      }.foldLeft(0.U)(_|_)
+      (writes, reads)
+    }.getOrElse((0.U, 0.U))
+    vos.io.older_mrf_reads := queued_mrf_reads |
+      Mux(vatOlder(vors.io.vat, vos.io.vat), vors.io.mrf_rintent, 0.U)
+    vors.io.older_mrf_writes := queued_mrf_writes | vos.io.mrf_inflight |
       Mux(vatOlder(vos.io.vat, vors.io.vat), vos.io.mrf_wintent, 0.U)
   }
 
@@ -631,18 +652,21 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
 
   // +opu_trace=1: per-cycle dispatch state, to line up with OuterProductSequencer's
   // OPS: and OuterProductReadoutSequencer's OPR: lines. The int issue queue's head
-  // waits on one of its sequencers (int_seq bits: 0 = int vxs, 1 = vos, 2 = vors);
-  // issq_stall bits (vls, vss, vps, int, fp) are full issue queues holding up the vdq.
+  // waits on one of its sequencers (int_seq bits: 0 = int vxs, 1 = vos, 2 = vors
+  // when it shares the queue); issq_stall bits (vls, vss, vps, int, fp, then the
+  // readout queue if any) are full issue queues holding up the vdq; riq_n counts
+  // the readouts waiting in the readout issue queue.
   for (vos <- vos; vors <- vors) {
     val trace = PlusArg("opu_trace", docstring = "Print per-cycle OPU sequencer and dispatch stall reasons") =/= 0.U
     val trace_cycle = RegInit(0.U(64.W))
     trace_cycle := trace_cycle + 1.U
     val int_issq = vxissqs.head
     val int_vxs = vxs.head.head
-    when (trace && (vdq.io.deq.valid || int_issq.io.deq.valid || vos.io.busy || vors.io.busy || int_vxs.io.busy)) {
-      printf("BE: c=%d in_v=%d in_r=%d vdq_v=%d vdq_r=%d issq_stall=%b int_v=%d int_seq=%b int_vat=%d int_r=%d vos=%d vors=%d vxs=%d vxs_fire=%d vls=%d vls_fire=%d vss=%d vss_fire=%d\n",
+    val riq_n = vorissq.map(q => PopCount(q.io.peek.map(_.valid))).getOrElse(0.U)
+    when (trace && (vdq.io.deq.valid || int_issq.io.deq.valid || vos.io.busy || vors.io.busy || int_vxs.io.busy || riq_n =/= 0.U)) {
+      printf("BE: c=%d in_v=%d in_r=%d vdq_v=%d vdq_r=%d issq_stall=%b int_v=%d int_seq=%b int_vat=%d int_r=%d riq_n=%d vos=%d vors=%d vxs=%d vxs_fire=%d vls=%d vls_fire=%d vss=%d vss_fire=%d\n",
         trace_cycle, io.dis.valid, io.dis.ready, vdq.io.deq.valid, vdq.io.deq.ready, issq_stall.asUInt,
-        int_issq.io.deq.valid, int_issq.io.deq.bits.seq, int_issq.io.deq.bits.vat, int_issq.io.deq.ready,
+        int_issq.io.deq.valid, int_issq.io.deq.bits.seq, int_issq.io.deq.bits.vat, int_issq.io.deq.ready, riq_n,
         vos.io.busy, vors.io.busy, int_vxs.io.busy, int_vxs.io.iss.fire,
         vls.io.busy, vls.io.iss.fire, vss.io.busy, vss.io.iss.fire)
     }

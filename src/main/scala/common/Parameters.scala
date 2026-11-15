@@ -352,6 +352,10 @@ case class VectorParams(
   vsissqEntries: Int = 0,
   vxissqEntries: Int = 0,
   vpissqEntries: Int = 0,
+  // OPU readouts (sf.vtmv.v.t): > 0 gives their sequencer an issue queue of its
+  // own, so readouts and sf.mm no longer wait behind each other in program order;
+  // 0 keeps them in the int issue queue
+  opuReadoutIssqEntries: Int = 0,
 
   dLen: Int = 64,
   mLen: Int = 64,
