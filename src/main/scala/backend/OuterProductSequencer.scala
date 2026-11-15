@@ -16,7 +16,7 @@ class OuterProductSequencerIO(implicit p: Parameters) extends SequencerIO(new Ou
   val rvs1 = Decoupled(new VectorReadReq)
   val rvs2 = Decoupled(new VectorReadReq)
 
-  val pipe_write_req = new VectorPipeWriteReqIO(opuWriteDepth+1)
+  val pipe_write_req = new VectorPipeWriteReqIO(opuMaxWriteDepth+1)
 
   val tail = Output(Bool())
   val write = Output(Valid(UInt(log2Ceil(egsTotal).W)))
@@ -218,16 +218,29 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
     fp8_hist_valid =/= 0.U)
 
   // ----------------------------------------------------------------------
-  // Move readout. A move-out crosses the systolic array on the same wavefront
-  // as every other op and is de-skewed at its edge, so whichever tile row or
-  // column it reads, it is written opuWriteDepth+1 cycles after issue, and
-  // move-outs can't collide with each other.
+  // Move readout. A move-out from cluster row (column) a is written
+  // opuWriteDepth(a)+1 cycles after issue. That depends on a unless the array
+  // is fully systolic; then move-outs that would leave the array in the same
+  // cycle are kept apart, which also keeps them from meeting in its pipes.
   val move_cluster = tss_idx(log2Ceil(yDim)-1, 0) // tile row (column) -> cluster row (column)
+  val move_depths = (0 until yDim).map(opuWriteDepth)
+  val move_depth = VecInit(move_depths.map(_.U(log2Ceil(opuMaxWriteDepth+1).W)))(move_cluster)
+
+  // this avoids write-structural-conflicts from the OPU
+  val exu_scheduler = Option.when(move_depths.distinct.size > 1) {
+    Module(new PipeScheduler(1, opuMaxWriteDepth+1))
+  }
+  exu_scheduler.foreach { s =>
+    s.io.reqs(0).request := valid && do_mvout
+    s.io.reqs(0).fire := io.iss.fire
+    s.io.reqs(0).depth := move_depth
+  }
+  val move_slot_free = exu_scheduler.map(_.io.reqs(0).available).getOrElse(true.B)
 
   // this avoids write-structural-hazards on bank ports with other FUs (maybe)
-  io.pipe_write_req.request := valid && do_mvout
+  io.pipe_write_req.request := valid && do_mvout && move_slot_free
   io.pipe_write_req.bank_sel := (if (vrfBankBits == 0) 1.U else UIntToOH(wvd_eg(vrfBankBits-1,0)))
-  io.pipe_write_req.pipe_depth := opuWriteDepth.U
+  io.pipe_write_req.pipe_depth := move_depth
   io.pipe_write_req.oldest := oldest
   io.pipe_write_req.fire := io.iss.fire
 
@@ -236,7 +249,8 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
     !fp8_conflict &&
     !(renv1 && !io.rvs1.ready) &&
     !(renv2 && !io.rvs2.ready) &&
-    !(do_mvout && !io.pipe_write_req.available)
+    !(do_mvout && !io.pipe_write_req.available) &&
+    !(do_mvout && !move_slot_free)
   )
 
   io.iss.valid := iss_valid
@@ -307,13 +321,25 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
 
   // ----------------------------------------------------------------------
   // Readout tracking: the Backend captures a move-out's element group as it
-  // leaves the array, opuWriteDepth cycles after issue, and writes it a cycle
-  // later
+  // leaves the array, move_depth cycles after issue, and writes it a cycle
+  // later. mvout_q(k) holds the move-out captured k cycles from now.
   val mvout_iss = Wire(new OuterProductMoveOut)
   mvout_iss.eg := wvd_eg
   mvout_iss.mask := io.iss.bits.mv_en.asUInt
   mvout_iss.col := col
-  val mvout_capture = Pipe(fire && do_mvout, mvout_iss, opuWriteDepth)
+  val mvout_q = Reg(Vec(opuMaxWriteDepth, new OuterProductMoveOut))
+  val mvout_q_valid = RegInit(0.U(opuMaxWriteDepth.W))
+  val mvout_ins = Mux(fire && do_mvout, UIntToOH(move_depth - 1.U, opuMaxWriteDepth), 0.U)
+  mvout_q_valid := (mvout_q_valid >> 1) | mvout_ins
+  for (k <- 0 until opuMaxWriteDepth) {
+    if (k+1 < opuMaxWriteDepth) {
+      when (mvout_q_valid(k+1)) { mvout_q(k) := mvout_q(k+1) }
+    }
+    when (mvout_ins(k)) { mvout_q(k) := mvout_iss }
+  }
+  val mvout_capture = Wire(Valid(new OuterProductMoveOut))
+  mvout_capture.valid := mvout_q_valid(0)
+  mvout_capture.bits := mvout_q(0)
   val mvout_write = Pipe(mvout_capture)
 
   io.write_reg_enable := mvout_capture.valid
@@ -331,10 +357,10 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   for (i <- 1 until fp8MaccLatency) { fp8_hist_entry(i) := fp8_hist_entry(i-1) }
 
   // The array is clock gated: keep it clocked from an issue until the op has
-  // crossed the array and any FP8 accumulate it started has landed. The
-  // counter starts full, so the array is also clocked through reset, which
-  // flushes the ops held in its registers.
-  val drain_cycles = opuWaveDepth + (if (vParams.useMxOPU) fp8MaccLatency else 0)
+  // crossed the array, any FP8 accumulate it started has landed, and any
+  // move-out has left it. The counter starts full, so the array is also
+  // clocked through reset, which flushes the ops held in its registers.
+  val drain_cycles = (opuWaveDepth + (if (vParams.useMxOPU) fp8MaccLatency else 0)) max (opuMaxWriteDepth - 2)
   val drain = RegInit(drain_cycles.U(log2Ceil(drain_cycles+1).W))
   when (fire) {
     drain := drain_cycles.U

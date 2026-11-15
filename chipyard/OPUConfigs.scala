@@ -111,3 +111,65 @@ class VMEV128D64DualShuttleConfig extends Config(
   new shuttle.common.WithShuttleTileBeatBytes(8) ++
   new shuttle.common.WithNShuttleCores(2) ++
   new chipyard.config.AbstractConfig)
+
+// ------------------------------------------------------------------------
+// OPU array pipelining sweeps (VectorParams.opuNSystolic): Sys<n> splits the
+// array into 2^n x 2^n sections; Sys0 is the broadcast array. The configs
+// above are fully systolic (n = log2(dLen/32)).
+
+class VMEV128D64Sys0ShuttleConfig extends Config(
+  new saturn.shuttle.WithShuttleVectorUnit(128, 64, VectorParams.opuParams.copy(opuNSystolic = 0)) ++
+  new chipyard.config.WithSystemBusWidth(64) ++
+  new shuttle.common.WithShuttleTileBeatBytes(8) ++
+  new shuttle.common.WithNShuttleCores(1) ++
+  new chipyard.config.AbstractConfig)
+
+class VMEV256D128MxSys0ShuttleConfig extends Config(
+  new saturn.shuttle.WithShuttleVectorUnit(256, 128, VectorParams.opuMxParams.copy(opuNSystolic = 0)) ++
+  new chipyard.config.WithSystemBusWidth(128) ++
+  new shuttle.common.WithShuttleTileBeatBytes(16) ++
+  new shuttle.common.WithNShuttleCores(1) ++
+  new chipyard.config.AbstractConfig)
+
+class VMEV256D128MxSys1ShuttleConfig extends Config(
+  new saturn.shuttle.WithShuttleVectorUnit(256, 128, VectorParams.opuMxParams.copy(opuNSystolic = 1)) ++
+  new chipyard.config.WithSystemBusWidth(128) ++
+  new shuttle.common.WithShuttleTileBeatBytes(16) ++
+  new shuttle.common.WithNShuttleCores(1) ++
+  new chipyard.config.AbstractConfig)
+
+class VMEV512D256Sys0ShuttleConfig extends Config(
+  new saturn.shuttle.WithShuttleVectorUnit(512, 256, VectorParams.opuParams.copy(opuNSystolic = 0)) ++
+  new chipyard.config.WithSystemBusWidth(256) ++
+  new shuttle.common.WithShuttleTileBeatBytes(32) ++
+  new shuttle.common.WithNShuttleCores(1) ++
+  new chipyard.config.AbstractConfig)
+
+class VMEV512D256Sys1ShuttleConfig extends Config(
+  new saturn.shuttle.WithShuttleVectorUnit(512, 256, VectorParams.opuParams.copy(opuNSystolic = 1)) ++
+  new chipyard.config.WithSystemBusWidth(256) ++
+  new shuttle.common.WithShuttleTileBeatBytes(32) ++
+  new shuttle.common.WithNShuttleCores(1) ++
+  new chipyard.config.AbstractConfig)
+
+class VMEV512D256Sys2ShuttleConfig extends Config(
+  new saturn.shuttle.WithShuttleVectorUnit(512, 256, VectorParams.opuParams.copy(opuNSystolic = 2)) ++
+  new chipyard.config.WithSystemBusWidth(256) ++
+  new shuttle.common.WithShuttleTileBeatBytes(32) ++
+  new shuttle.common.WithNShuttleCores(1) ++
+  new chipyard.config.AbstractConfig)
+
+// With the column-readout pipe (useOpuColReadout), for testing column moves
+class VMEV256D128MxColSys0ShuttleConfig extends Config(
+  new saturn.shuttle.WithShuttleVectorUnit(256, 128, VectorParams.opuMxParams.copy(useOpuColReadout = true, opuNSystolic = 0)) ++
+  new chipyard.config.WithSystemBusWidth(128) ++
+  new shuttle.common.WithShuttleTileBeatBytes(16) ++
+  new shuttle.common.WithNShuttleCores(1) ++
+  new chipyard.config.AbstractConfig)
+
+class VMEV256D128MxColSys1ShuttleConfig extends Config(
+  new saturn.shuttle.WithShuttleVectorUnit(256, 128, VectorParams.opuMxParams.copy(useOpuColReadout = true, opuNSystolic = 1)) ++
+  new chipyard.config.WithSystemBusWidth(128) ++
+  new shuttle.common.WithShuttleTileBeatBytes(16) ++
+  new shuttle.common.WithNShuttleCores(1) ++
+  new chipyard.config.AbstractConfig)

@@ -372,6 +372,11 @@ case class VectorParams(
   // the OPU's horizontal pipe (in_pipe_h/out_pipe_h) that this needs
   useOpuColReadout: Boolean = false,
 
+  // OPU array pipelining: its clusters are split into 2^n x 2^n sections,
+  // broadcast within a section and one register stage apart between sections.
+  // 0 is a broadcast array; -1, or log2(dLen/32), is fully systolic.
+  opuNSystolic: Int = -1,
+
   // for comparisons only
   hazardingMultiplier: Int = 0,
   hwachaLimiter: Option[Int] = None,

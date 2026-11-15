@@ -59,7 +59,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   val vxus = xissParams.map(_.seqs.map(s => Module(new ExecutionUnit(s.fus, s.name)).suggestName(s"vxu${s.name}")))
   val flat_vxus = vxus.flatten
   val vopu = Option.when(useOpu) { Module(new OuterProductUnit) }
-  val maxPipeDepth = (flat_vxus.map(_.maxPipeDepth) ++ vopu.map(_.opuWriteDepth + 1)).max
+  val maxPipeDepth = (flat_vxus.map(_.maxPipeDepth) ++ vopu.map(_.opuMaxWriteDepth + 1)).max
 
 
   val vls = Module(new LoadSequencer)
