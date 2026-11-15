@@ -18,23 +18,26 @@
 
 static uint32_t dram[N] __attribute__((aligned(64)));
 static uint32_t shadow[N];
-static uint32_t a[N], got[N];
+static uint32_t a[N], got[N], prev_a[N], old[N];
 
 static uint32_t seed = 1;
 static uint32_t rnd(void) { seed = seed * 1664525u + 1013904223u; return seed >> 4; }
 
-static size_t fails, checks;
+static size_t fails, checks, first_bad;
 
-static void compare(const char* what, const char* where, size_t trial, const uint32_t* g, const uint32_t* want, size_t n) {
+// 1 (and the first mismatch in first_bad) if g differs from want
+static int compare(const char* what, const char* where, size_t trial, const uint32_t* g, const uint32_t* want, size_t n) {
   checks++;
   for (size_t i = 0; i < n; i++) {
     if (g[i] != want[i]) {
       if (fails < 20)
         printf("FAIL %s (%s) trial %lu [%lu of %lu]: got 0x%08x, expected 0x%08x\n", what, where, trial, i, n, g[i], want[i]);
       fails++;
-      return;
+      first_bad = i;
+      return 1;
     }
   }
+  return 0;
 }
 
 // dst[0..n) = src[0..n), as unit-stride vector loads and stores
@@ -64,13 +67,22 @@ static void run(uint32_t* r, const char* where) {
     // the second access starts anywhere from len2 - 1 words before the first to its last word
     long o2 = (long)off + (long)(rnd() % (len + len2 - 1)) - (long)(len2 - 1);
     size_t off2 = o2 < 0 ? 0 : (size_t)o2 > N - len2 ? N - len2 : (size_t)o2;
+    for (size_t i = 0; i < len; i++) prev_a[i] = a[i];
     for (size_t i = 0; i < len; i++) a[i] = rnd();
     switch (kind) {
     case 0:  // store, then an overlapping load
       vcopy(r + off, a, len);
       vcopy(got, r + off2, len2);
+      for (size_t i = 0; i < len2; i++) old[i] = shadow[off2 + i];
       for (size_t i = 0; i < len; i++) shadow[off + i] = a[i];
-      compare("store->load", where, t, got, shadow + off2, len2);
+      if (compare("store->load", where, t, got, shadow + off2, len2)) {
+        // what the failing word held: before the store, or this word's previous source
+        size_t i = first_bad;
+        long s = (long)(off2 + i) - (long)off;
+        printf("  off=%lu len=%lu off2=%lu len2=%lu: word %lu held 0x%08x before the store%s",
+               off, len, off2, len2, off2 + i, old[i], s >= 0 && (size_t)s < len ? "" : "\n");
+        if (s >= 0 && (size_t)s < len) printf("; its source a[%ld] was 0x%08x the trial before\n", s, prev_a[s]);
+      }
       break;
     case 1:  // load, then an overlapping store
       vcopy(got, r + off2, len2);
