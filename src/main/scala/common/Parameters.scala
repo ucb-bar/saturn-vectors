@@ -401,6 +401,12 @@ case class VectorParams(
   // when they go to different places (e.g. operand loads from the TCM while the
   // stores go out to the L2)
   tlSplitPorts: Boolean = false,
+  // With tlSplitPorts on Shuttle: the store edge leaves the tile on its own master
+  // port (the vector unit's tlNode) rather than sharing the tile crossbar's, so
+  // loads and stores stay on separate links to the system bus (and, with a banked
+  // L2, mostly to separate banks). Stores to this core's TCM then go out of the
+  // tile and back in through its slave port.
+  tlStoreTilePort: Boolean = false,
 
   // Add OPU to design
   useOpu : Boolean = false,
@@ -427,6 +433,7 @@ case class VectorParams(
 
   require(dLen >= 64, "dLen must be >= 64")
   require((dLen & (dLen - 1)) == 0, "dLen must be power of 2")
+  require(!tlStoreTilePort || tlSplitPorts, "tlStoreTilePort needs tlSplitPorts")
   require(mLen >= 64 && mLen <= 512, "mLen must be >= 64 and <= 512")
   require((mLen & (mLen - 1)) == 0, "mLen must be power of 2")
 }

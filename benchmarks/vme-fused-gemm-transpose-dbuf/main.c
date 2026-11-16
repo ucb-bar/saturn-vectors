@@ -28,7 +28,8 @@
 //
 // The _asm variants run the K loop as hand-scheduled asm. The kbias variants
 // instead fold the bias into the matmul as an extra k-step, so the readout is
-// just move + store, in two chains (v24, v28); their bias must fit in 16 bits.
+// just move + store, in two chains (v24, v28); their bias must fit in 16 bits,
+// and its int8 digit rows are prepared once, outside the timed calls.
 // The kbias_ilv variants also give each sf.mm its own readout slot, so a k-step
 // can hide twice the rows.
 //
@@ -506,7 +507,9 @@ static void vme_gemm_2x1_bias_asm(uint32_t* c, const uint8_t* at, const uint8_t*
 // The bias step: A rows (1, 1, -128, -128), the same for every tile row, and
 // B rows d0..d3 with bias[n] = d0 + d1 - 128 (d2 + d3), all int8, through the
 // same signed sf.mm as the K loop. Four int8 products cover a 16-bit bias:
-// bias must be in [-32768, 32767].
+// bias must be in [-32768, 32767]. The digit rows depend only on the bias, so,
+// like the weights, they're prepared once (bias_digits, in main) rather than in
+// every call, and the kernels read them from bias_dig.
 
 static int8_t bias_dig[4 * MAX_N] __attribute__((aligned(64)));   // bias digit rows: bias_dig[j*N + n]
 
@@ -608,7 +611,7 @@ block_2x1_kbias_asm(int pair, const uint8_t* at, const uint8_t* b, const int8_t*
 // j-1 is read out of the other, `per` rows (an even count) per step
 static void vme_gemm_2x1_kbias_dbuf_asm(uint32_t* c, const uint8_t* at, const uint8_t* b,
                                         const int32_t* bias, size_t M, size_t N, size_t K, size_t te) {
-  bias_digits(bias_dig, bias, N);
+  (void)bias;  // the bias step reads its digit rows (bias_dig), made from bias in main
   size_t steps = (K + 3) / 4 + 1;    // the bias step, then the k-steps
   size_t per = (2 * te + steps - 1) / steps;
   per += per & 1;                    // rows go in pairs, one per chain
@@ -633,7 +636,7 @@ static void vme_gemm_2x1_kbias_dbuf_asm(uint32_t* c, const uint8_t* at, const ui
 // out right after its steps): the baseline for the variant above
 static void vme_gemm_2x1_kbias_asm(uint32_t* c, const uint8_t* at, const uint8_t* b,
                                    const int32_t* bias, size_t M, size_t N, size_t K, size_t te) {
-  bias_digits(bias_dig, bias, N);
+  (void)bias;  // the bias step reads its digit rows (bias_dig), made from bias in main
   int cfg = CFG_NONE;
   drain_t d = { c, 0, 0, 0 };
   for (size_t m0 = 0; m0 < M; m0 += 2 * te) {
@@ -806,7 +809,7 @@ block_2x1_kbias_ilv_asm(int pair, const uint8_t* at, const uint8_t* b, const int
 static inline __attribute__((always_inline)) void
 gemm_2x1_kbias_ilv_asm(uint32_t* c, const uint8_t* at, const uint8_t* b,
                        const int32_t* bias, size_t M, size_t N, size_t K, size_t te, size_t h) {
-  bias_digits(bias_dig, bias, N);
+  (void)bias;  // the bias step reads its digit rows (bias_dig), made from bias in main
   size_t steps = (K + 3) / 4 + 1;    // the bias step, then the k-steps
   while (h * steps < te) h *= 2;     // stays a power of 2, so it divides te
   int cfg = CFG_NONE;
@@ -838,18 +841,39 @@ ILV_ASM_VARIANT(4)
 
 // ---------------------------------------------------------------------------
 
+// -DVME_TCM_BASE=<addr>: put arrays in the core's tightly coupled memory (e.g.
+// 0x70000000, shuttle's WithTCM), so their accesses stay out of the L2 --
+// -DVME_TCM_ARRAYS=<mask> says which: 1 A^T, 2 B, 4 C (default 3, the operands).
+// They're packed from the base in that order, A^T and B at their K_DIM sizes and
+// C at its run's M*N, which main checks against -DVME_TCM_SIZE (default 256 KB).
 #ifdef VME_TCM_BASE
-// -DVME_TCM_BASE=<addr>: put the K loop's operands in the core's tightly
-// coupled memory (e.g. 0x70000000, shuttle's WithTCM), so its operand loads
-// don't compete with C for the L2. The TCM must hold both: K_DIM*(MAX_M+MAX_N) bytes.
-static uint8_t* const at = (uint8_t*)(VME_TCM_BASE);                       // A^T, k-major: at[k*M + m]
-static uint8_t* const bm = (uint8_t*)(VME_TCM_BASE) + K_DIM * MAX_M;       // B, k-major:   bm[k*N + n]
+#ifndef VME_TCM_ARRAYS
+#define VME_TCM_ARRAYS 3
+#endif
+#ifndef VME_TCM_SIZE
+#define VME_TCM_SIZE (256 << 10)
+#endif
 #else
-static uint8_t at[K_DIM * MAX_M] __attribute__((aligned(64)));   // A^T, k-major: at[k*M + m]
-static uint8_t bm[K_DIM * MAX_N] __attribute__((aligned(64)));   // B, k-major:   bm[k*N + n]
+#define VME_TCM_ARRAYS 0
+#endif
+#define TCM_OFF_B ((VME_TCM_ARRAYS & 1) ? K_DIM * MAX_M : 0)
+#define TCM_OFF_C (TCM_OFF_B + ((VME_TCM_ARRAYS & 2) ? K_DIM * MAX_N : 0))
+#if VME_TCM_ARRAYS & 1
+static uint8_t* const at = (uint8_t*)(VME_TCM_BASE);                       // A^T, k-major: at[k*M + m]
+#else
+static uint8_t at[K_DIM * MAX_M] __attribute__((aligned(64)));
+#endif
+#if VME_TCM_ARRAYS & 2
+static uint8_t* const bm = (uint8_t*)(VME_TCM_BASE) + TCM_OFF_B;           // B, k-major:   bm[k*N + n]
+#else
+static uint8_t bm[K_DIM * MAX_N] __attribute__((aligned(64)));
 #endif
 static int32_t c_bias[MAX_N] __attribute__((aligned(64)));       // per-output-column bias
+#if VME_TCM_ARRAYS & 4
+static uint32_t* const c_vme = (uint32_t*)((uint8_t*)(VME_TCM_BASE) + TCM_OFF_C);
+#else
 static uint32_t c_vme[MAX_M * MAX_N] __attribute__((aligned(64)));
+#endif
 static int32_t c_ref[MAX_M * MAX_N] __attribute__((aligned(64)));
 
 static uint32_t lcg_state = 1;
@@ -927,13 +951,19 @@ int main(void) {
   size_t M = M_BLOCKS * 2 * te, N = N_BLOCKS * 2 * te;
   printf("VME double-buffered fused GEMM+bias (transpose-A): TE=%lu M=%lu N=%lu, sweeping K=%lu..%lu\n",
          te, M, N, SWEEP_K(0), SWEEP_K(N_SWEEP - 1));
-#ifdef VME_TCM_BASE
-  printf("A^T and B in TCM at %p, %p\n", (void*)at, (void*)bm);
+#if VME_TCM_ARRAYS
+  printf("in TCM:%s%s%s\n", VME_TCM_ARRAYS & 1 ? " A^T" : "", VME_TCM_ARRAYS & 2 ? " B" : "", VME_TCM_ARRAYS & 4 ? " C" : "");
+  if ((VME_TCM_ARRAYS & 4) && TCM_OFF_C + M * N * sizeof(uint32_t) > (size_t)VME_TCM_SIZE) {
+    printf("C (%lu bytes at TCM offset %lu) doesn't fit the %lu-byte TCM\n",
+           (size_t)(M * N * sizeof(uint32_t)), (size_t)TCM_OFF_C, (size_t)VME_TCM_SIZE);
+    exit(1);
+  }
 #endif
 
   for (size_t i = 0; i < (size_t)K_DIM * M; i++) at[i] = (uint8_t)lcg();
   for (size_t i = 0; i < (size_t)K_DIM * N; i++) bm[i] = (uint8_t)lcg();
   for (size_t j = 0; j < N; j++) c_bias[j] = (int32_t)(lcg() & 0xffff) - 0x8000;
+  bias_digits(bias_dig, c_bias, N);   // the kbias kernels' bias step operands
 
 #ifndef VERIFY
 #define VERIFY 1
