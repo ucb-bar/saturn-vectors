@@ -47,6 +47,16 @@ class VMEV128D64MxCosimShuttleConfig extends Config(
   new chipyard.config.WithTraceIO ++
   new shuttle.common.WithShuttleDebugROB ++
   new VMEV128D64MxShuttleConfig)
+// ... with a TACIT (timing-accurate control-flow trace) encoder. Target 0 (the
+// always-ready sink) never stalls the core; the arbiter monitor writes the
+// encoded stream to trace_monitor_*.encoded.trace in the simulator's working
+// directory, for software/tacit_decoder. (No TraceSinkDMA: its 256 B register
+// block isn't page-aligned, which Saturn's PipelinedFaultCheck requires.)
+class VMEV128D64MxTacitShuttleConfig extends Config(
+  new tacit.WithTraceSinkAlways(0) ++
+  new chipyard.config.WithTraceArbiterMonitor ++
+  new chipyard.WithTacitEncoder ++
+  new VMEV128D64MxShuttleConfig)
 class VMEV256D128MxShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(256, 128, VMEVectorParams.opuMx))
 class VMEV256D64MxShuttleConfig  extends Config(new WithVMETCM ++ new WithVMEShuttle(256, 64, VMEVectorParams.opuMx))
 class VMEV512D256MxShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(512, 256, VMEVectorParams.opuMx))
