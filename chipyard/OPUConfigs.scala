@@ -40,6 +40,13 @@ class VMEV512D128ShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShutt
 class VMEV1024D256ShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(1024, 256, VMEVectorParams.opu))
 
 class VMEV128D64MxShuttleConfig  extends Config(new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMx))
+// ... checked instruction by instruction against spike (testchipip cospike; run
+// with a spike that has Zvt, e.g. built against it via RISCV=<spike-zvt install>)
+class VMEV128D64MxCosimShuttleConfig extends Config(
+  new chipyard.harness.WithCospike ++
+  new chipyard.config.WithTraceIO ++
+  new shuttle.common.WithShuttleDebugROB ++
+  new VMEV128D64MxShuttleConfig)
 class VMEV256D128MxShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(256, 128, VMEVectorParams.opuMx))
 class VMEV256D64MxShuttleConfig  extends Config(new WithVMETCM ++ new WithVMEShuttle(256, 64, VMEVectorParams.opuMx))
 class VMEV512D256MxShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(512, 256, VMEVectorParams.opuMx))
