@@ -280,7 +280,7 @@ class FPDivSqrt(implicit p: Parameters) extends IterativeFunctionalUnit()(p) wit
 
   val divSqrt_outs = divSqrts.zip(fTypes).map { case (f,ft) =>
     val eew = log2Ceil(ft.ieeeWidth / 8)
-    f.io.inValid := iss_fire_pipe && op.rvd_eew === eew.U && (div_op || (op.opff6 === OPFFunct6.funary1 && op.rs1 === 0.U))
+    f.io.inValid := iss_fire_pipe && op.wmask.orR && op.rvd_eew === eew.U && (div_op || (op.opff6 === OPFFunct6.funary1 && op.rs1 === 0.U))
 
     val recvs1 = ft.recode(rvs1_bits)
     val recvs2 = ft.recode(rvs2_bits)
@@ -332,7 +332,7 @@ class FPDivSqrt(implicit p: Parameters) extends IterativeFunctionalUnit()(p) wit
     Seq(gen_vfclass, recSqrt7.io.out, rec7.io.out, divsqrt_reg)
   )(63,0)
 
-  io.write.valid := valid && ((vfclass_inst || vfrsqrt7_inst || vfrec7_inst) || divsqrt_valid)
+  io.write.valid := valid && (!op.wmask.orR || (vfclass_inst || vfrsqrt7_inst || vfrec7_inst) || divsqrt_valid)
   io.write.bits.eg := op.wvd_eg
   io.write.bits.mask := FillInterleaved(8, op.wmask)
   io.write.bits.data := Fill(dLenB >> 3, out)
