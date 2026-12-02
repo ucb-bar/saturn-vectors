@@ -140,3 +140,19 @@ generators/saturn/models/run_opu_check.sh OPUV256D128P3109ShuttleConfig /tmp/p31
 `OPUV256D128MxShuttleConfig` on OCP FP8.
 
 Pass: `TOTAL MISMATCHES: 0` on the last line.
+
+### 6. Check the FMA lanes in scaled mode (about 5 minutes)
+
+Every code pair of both formats on the widened lanes, with sampled
+accumulators and scales, in all five rounding modes:
+
+```bash
+source env.sh
+make -C sims/verilator verilog CONFIG=P3109BlockV256D128ShuttleConfig
+generators/saturn/models/run_fma_check.sh P3109BlockV256D128ShuttleConfig /tmp/p3109-fma
+```
+
+Pass: `TOTAL MISMATCHES: 0` on the last line.
+
+The tests that run programs on the whole chip in scaled mode are listed in
+`docs/scaled-mode.md`, under "Running the tests".

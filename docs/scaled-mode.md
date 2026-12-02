@@ -49,7 +49,7 @@ not written: they are the result block's scale, an input (P3109 §5.7).
   source may be another operand's scale register (`vfadd.vv v8, v2, v3`): both
   only read it.
 - Along the blocks (one scale per E ≥ 16 consecutive elements), LMUL > 1 lets
-  one scale-register load serve several blocks (`benchmarks/vec-block-lmul`).
+  one scale-register load serve several blocks.
 - A scalar (`.vf`) operand and a BF16 operand are not blocks: their scale is 1.
 - Scale codes: 0 is zero, 255 is NaN, c is 2^(c−128) (as for `OPFMACC.S`).
 
@@ -164,3 +164,35 @@ None of this is architectural:
   conversions with reused scale registers: 4, as unscaled.
 - **Against software** (`benchmarks/vec-block-kernels`): dequantize and
   quantize ≈ 2× faster, GEMV 1.16×, all bit-identical.
+
+## Running the tests
+
+Run from the Chipyard root, after `source env.sh`. Each program prints one
+line per test and a final count; the cycle counts of the timing programs are
+deterministic for a given binary.
+
+```bash
+# simulator, once per config
+make -C sims/verilator CONFIG=P3109BlockV256D128ShuttleConfig
+# program; EXTRA_CFLAGS passes the -D options below
+make -C generators/saturn/benchmarks vec-block.riscv
+make -C sims/verilator run-binary-fast CONFIG=P3109BlockV256D128ShuttleConfig \
+  BINARY=$PWD/generators/saturn/benchmarks/vec-block.riscv LOADMEM=1
+```
+
+| Program | Config | Checks or measures |
+|---|---|---|
+| `vec-block` | `P3109BlockV256D128ShuttleConfig` | 133 tests: the scaled instructions at LMUL 1, E = 1, 2, 8, 32 |
+| `vec-block-cover` | same | 49 tests: LMUL 2 to 8, masks, tails |
+| `vec-block-illegal` | same | the register uses that trap, and their legal neighbours |
+| `vec-block-illegal`, `-DOPU` | `OPUV256D128P3109BlockShuttleConfig` | the same for `OPFMACC.S` and scaled `OPFMACC` |
+| `opu-scaled-gemm`, `-DSCALEDMODE` | same | block-scaled GEMMs through scaled `OPFMACC`; data from `gen_data.py --coarse` |
+| `opu-scaled-gemm`, `-DFP4` | `OPUV256D128P3109FP4ShuttleConfig` | FP4 pairs; data from `gen_data.py --fp4` |
+| `vtype-fmt`, `-DFMT_BITS=2` | same | the element-format bits of `vtype` |
+| `vec-block-timing` | `P3109BlockV256D128ShuttleConfig` | cycles per scaled instruction, by E |
+| `vec-block-kernels` | same | quantize, dequantize and GEMV against software scaling; the baselines use `.vf` at SEW 16, so their outputs differ until #104 is fixed |
+| `opu-timing`, `-DRULES=4`, `5`, `6` | the OPU configs above | cycles per `OPFMACC.S` pattern; `fit.py` gives the cost per iteration |
+
+`models/README.md` covers the checks of single units, which need no
+simulator of the whole chip.
+
