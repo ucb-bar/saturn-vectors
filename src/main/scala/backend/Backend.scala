@@ -140,12 +140,13 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   ))).decode(vdq.io.deq.bits)
 
   // Load sequencer
-  vlissq.io.enq.bits.nf_log2 := log2_up(vdq.io.deq.bits.nf, 8)
+  // seg_nf: a whole-register access's emul already spans its nf+1 registers
+  vlissq.io.enq.bits.nf_log2 := log2_up(vdq.io.deq.bits.seg_nf, 8)
   vlissq.io.enq.bits.renvm := !vdq.io.deq.bits.vm
   vlissq.io.enq.bits.wvd   := true.B
 
   // Store sequencer
-  vsissq.io.enq.bits.nf_log2 := log2_up(vdq.io.deq.bits.nf, 8)
+  vsissq.io.enq.bits.nf_log2 := log2_up(vdq.io.deq.bits.seg_nf, 8)
   vsissq.io.enq.bits.renvd := true.B
   vsissq.io.enq.bits.renvm := !vdq.io.deq.bits.vm && vdq.io.deq.bits.mop === mopUnit
 

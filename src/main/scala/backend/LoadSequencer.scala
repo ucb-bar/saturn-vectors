@@ -39,7 +39,8 @@ class LoadSequencer(implicit p: Parameters) extends Sequencer[LoadRespMicroOp]()
     for (i <- 0 until 32) {
       val group = i.U >> iss_inst.emul
       val rd_group = iss_inst.rd >> iss_inst.emul
-      wvd_arch_mask(i) := group >= rd_group && group <= (rd_group + iss_inst.nf)
+      // a whole-register load's emul already spans its nf+1 registers
+      wvd_arch_mask(i) := group >= rd_group && group <= (rd_group + iss_inst.seg_nf)
     }
     wvd_mask := FillInterleaved(egsPerVReg, wvd_arch_mask.asUInt)
     rvm_mask := Mux(!iss_inst.vm, ~(0.U(egsPerVReg.W)), 0.U)
