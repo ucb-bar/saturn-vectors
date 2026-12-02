@@ -318,8 +318,46 @@ static void vme_gemm_2x1_bias(uint32_t* c, const uint8_t* at, const uint8_t* b,
 #define OPLD(VREG, PTR) "vle8.v " VREG ", (%[" PTR "])\n\t"
 #endif
 
+// -DVME_TK=2: the hand-scheduled k-steps below (DBUF_ASM_STEP_, and the bias
+// asm/dbuf asm and kbias asm/dbuf asm kernels built on it) take 2 rows of K per
+// sf.mm instead of 4: half the cycles per sf.mm, twice the sf.mm's and steps. The
+// kbias bias step stays tk = 4 (four digit rows), so each such k-step first
+// re-sets tk. The C kernels and the ilv kernels always use tk = 4.
+#ifndef VME_TK
+#define VME_TK 4
+#endif
+#if VME_TK == 4
+#define ASM_TK_SET ""
+#define ASM_OPERAND_LOADS                                                                      \
+    OPLD("v0", "pa0")  "add %[t0], %[pa0], %[lda]\n\t"                               \
+    OPLD("v8", "pa1")  "add %[t1], %[pa1], %[lda]\n\t"                               \
+    OPLD("v16", "pb")  "add %[t2], %[pb], %[ldb]\n\t"                                \
+    OPLD("v2", "t0")   "add %[t0], %[pa0], %[lda2]\n\t"                              \
+    OPLD("v10", "t1")  "add %[t1], %[pa1], %[lda2]\n\t"                              \
+    OPLD("v18", "t2")  "add %[t2], %[pb], %[ldb2]\n\t"                               \
+    OPLD("v4", "t0")   "add %[t0], %[pa0], %[lda3]\n\t"                              \
+    OPLD("v12", "t1")  "add %[t1], %[pa1], %[lda3]\n\t"                              \
+    OPLD("v20", "t2")  "add %[t2], %[pb], %[ldb3]\n\t"                               \
+    OPLD("v6", "t0")   "add %[pa0], %[pa0], %[lda4]\n\t"                             \
+    OPLD("v14", "t1")  "add %[pa1], %[pa1], %[lda4]\n\t"                             \
+    OPLD("v22", "t2")  "add %[pb], %[pb], %[ldb4]\n\t"
+#elif VME_TK == 2
+#define ASM_TK_SET ".insn r 0x57, 7, 0x44, x0, %[tkn], x2\n\t"   /* sf.msettk 2 (after a bias step) */
+#define ASM_OPERAND_LOADS                                                                      \
+    OPLD("v0", "pa0")  "add %[t0], %[pa0], %[lda]\n\t"                               \
+    OPLD("v8", "pa1")  "add %[t1], %[pa1], %[lda]\n\t"                               \
+    OPLD("v16", "pb")  "add %[t2], %[pb], %[ldb]\n\t"                                \
+    OPLD("v2", "t0")   "add %[pa0], %[pa0], %[lda2]\n\t"                             \
+    OPLD("v10", "t1")  "add %[pa1], %[pa1], %[lda2]\n\t"                             \
+    OPLD("v18", "t2")  "add %[pb], %[pb], %[ldb2]\n\t"
+#else
+#error "VME_TK must be 2 or 4"
+#endif
+// row-pointer step of one k-step (lda4/ldb4 or lda2/ldb2)
+#define LD_TK(ld4, ld2) (VME_TK == 4 ? (ld4) : (ld2))
+
 // One full k-step of a 2te x te block, entered and left under e8w4 (tm = tn =
-// te, tk = 4) with this k-step's operands already loaded:
+// te, tk = VME_TK) with this k-step's operands already loaded:
 //  - sf.mm into the upper and lower tiles (UP/DN: their rd encodings);
 //  - the next k-step's 12 operand rows, from row-0 pointers pa0/pa1/pb that
 //    then step 4 rows. Each address add is two or more instructions ahead of
@@ -332,18 +370,8 @@ static void vme_gemm_2x1_bias(uint32_t* c, const uint8_t* at, const uint8_t* b,
   asm volatile(                                                                                \
     ".insn r 0x77, 0, 0x79, " UP ", x16, x0\n\t"                                              \
     ".insn r 0x77, 0, 0x79, " DN ", x16, x8\n\t"                                              \
-    OPLD("v0", "pa0")  "add %[t0], %[pa0], %[lda]\n\t"                               \
-    OPLD("v8", "pa1")  "add %[t1], %[pa1], %[lda]\n\t"                               \
-    OPLD("v16", "pb")  "add %[t2], %[pb], %[ldb]\n\t"                                \
-    OPLD("v2", "t0")   "add %[t0], %[pa0], %[lda2]\n\t"                              \
-    OPLD("v10", "t1")  "add %[t1], %[pa1], %[lda2]\n\t"                              \
-    OPLD("v18", "t2")  "add %[t2], %[pb], %[ldb2]\n\t"                               \
-    OPLD("v4", "t0")   "add %[t0], %[pa0], %[lda3]\n\t"                              \
-    OPLD("v12", "t1")  "add %[t1], %[pa1], %[lda3]\n\t"                              \
-    OPLD("v20", "t2")  "add %[t2], %[pb], %[ldb3]\n\t"                               \
-    OPLD("v6", "t0")   "add %[pa0], %[pa0], %[lda4]\n\t"                             \
-    OPLD("v14", "t1")  "add %[pa1], %[pa1], %[lda4]\n\t"                             \
-    OPLD("v22", "t2")  "add %[pb], %[pb], %[ldb4]\n\t"                               \
+    ASM_TK_SET                                                                                 \
+    ASM_OPERAND_LOADS                                                                          \
     "bgeu %[stop], %[left], 3f\n\t"                                                            \
     ".insn 4, " VME_MSETMTYPEI_E32W1 "\n\t"                                                    \
     ".insn 4, " VME_MSETMTYPEI_E32W1 "\n\t"                                                    \
@@ -353,7 +381,7 @@ static void vme_gemm_2x1_bias(uint32_t* c, const uint8_t* at, const uint8_t* b,
     ".insn 4, " VME_MSETMTYPEI_E8W4A "\n\t"                                                    \
     ".insn r 0x57, 7, 0x44, x0, %[te], x0\n\t"                    /* sf.msettn te */          \
     ".insn r 0x57, 7, 0x44, x0, %[te], x1\n\t"                    /* sf.msettm te */          \
-    ".insn r 0x57, 7, 0x44, x0, %[four], x2\n\t"                  /* sf.msettk 4 */           \
+    ".insn r 0x57, 7, 0x44, x0, %[tkn], x2\n\t"                   /* sf.msettk tk */          \
     "3:"                                                                                       \
     : [pa0] "+r"(pa0), [pa1] "+r"(pa1), [pb] "+r"(pb),                                        \
       [dst] "+r"(d->dst), [tss] "+r"(d->tss), [left] "+r"(d->left),                            \
@@ -361,7 +389,7 @@ static void vme_gemm_2x1_bias(uint32_t* c, const uint8_t* at, const uint8_t* b,
     : [lda] "r"(lda), [lda2] "r"(lda2), [lda3] "r"(lda3), [lda4] "r"(lda4),                    \
       [ldb] "r"(ldb), [ldb2] "r"(ldb2), [ldb3] "r"(ldb3), [ldb4] "r"(ldb4),                    \
       [stop] "r"(stop), [te] "r"(te), [tssl] "r"(d->tss_lower), [nst] "r"(nst),               \
-      [four] "r"(four)                                                                         \
+      [tkn] "r"(tkn)                                                                           \
     : "memory")
 
 // One row per iteration: tile row -> v24, add the bias slice in v28, store
@@ -408,33 +436,33 @@ block_2x1_asm(int pair, const uint8_t* at, const uint8_t* b, size_t m0, size_t n
   const uint8_t* pb = b + n0;
   size_t lda = M, lda2 = 2 * M, lda3 = 3 * M, lda4 = 4 * M;
   size_t ldb = N, ldb2 = 2 * N, ldb3 = 3 * N, ldb4 = 4 * N;
-  size_t nst = N * sizeof(uint32_t), four = 4, t0, t1, t2;
-  cfg_mm(cfg, te, K < 4 ? K : 4);
+  size_t nst = N * sizeof(uint32_t), tkn = VME_TK, t0, t1, t2;
+  cfg_mm(cfg, te, K < VME_TK ? K : VME_TK);
   if (pair) { VME_VTZERO(2); VME_VTZERO(3); } else { VME_VTZERO(0); VME_VTZERO(1); }
-  load_k_2x1(pa0, pa1, pb, M, N, K < 4 ? K : 4);
-  pa0 += lda4;
-  pa1 += lda4;
-  pb += ldb4;
+  load_k_2x1(pa0, pa1, pb, M, N, K < VME_TK ? K : VME_TK);
+  pa0 += LD_TK(lda4, lda2);
+  pa1 += LD_TK(lda4, lda2);
+  pb += LD_TK(ldb4, ldb2);
   size_t k0 = 0, s = 0;
-  for (; k0 + 8 <= K; k0 += 4, s++) {
+  for (; k0 + 2 * VME_TK <= K; k0 += VME_TK, s++) {
     // stop == left skips the step's slot, type switches included
     size_t stop = d->left;
     if ((s + 1) % g == 0) stop = d->left > per ? d->left - per : 0;
     if (pair) DBUF_ASM_STEP("x17", "x25"); else DBUF_ASM_STEP("x1", "x9");
   }
-  *cfg = 4;  // the asm steps leave e8w4 with tk = 4
-  for (; k0 < K; k0 += 4, s++) {
-    size_t kk = K - k0 < 4 ? K - k0 : 4;
+  *cfg = VME_TK;  // the asm steps leave e8w4 with tk = VME_TK
+  for (; k0 < K; k0 += VME_TK, s++) {
+    size_t kk = K - k0 < VME_TK ? K - k0 : VME_TK;
     cfg_mm(cfg, te, kk);
     if (pair) VME_MM_S_S(2, 0, 16); else VME_MM_S_S(0, 0, 16);
     if (pair) VME_MM_S_S(3, 8, 16); else VME_MM_S_S(1, 8, 16);
-    if (k0 + 4 < K) {
-      load_k_2x1(pa0, pa1, pb, M, N, K - k0 - 4 < 4 ? K - k0 - 4 : 4);
-      pa0 += lda4;
-      pa1 += lda4;
-      pb += ldb4;
+    if (k0 + VME_TK < K) {
+      load_k_2x1(pa0, pa1, pb, M, N, K - k0 - VME_TK < VME_TK ? K - k0 - VME_TK : VME_TK);
+      pa0 += LD_TK(lda4, lda2);
+      pa1 += LD_TK(lda4, lda2);
+      pb += LD_TK(ldb4, ldb2);
     }
-    if (d->left && ((s + 1) % g == 0 || k0 + 4 >= K)) {
+    if (d->left && ((s + 1) % g == 0 || k0 + VME_TK >= K)) {
       cfg_mv(cfg, te);
       drain_rows(d, per, N, te);
     }
@@ -447,7 +475,7 @@ block_2x1_asm(int pair, const uint8_t* at, const uint8_t* b, size_t m0, size_t n
 static inline __attribute__((always_inline)) void
 gemm_2x1_bias_dbuf_asm(uint32_t* c, const uint8_t* at, const uint8_t* b,
                        const int32_t* bias, size_t M, size_t N, size_t K, size_t te, size_t g) {
-  size_t nk = (K + 3) / 4;
+  size_t nk = (K + VME_TK - 1) / VME_TK;
   size_t slots = (nk + g - 1) / g;
   size_t per = (2 * te + slots - 1) / slots;
   int cfg = CFG_NONE;
@@ -576,17 +604,17 @@ block_2x1_kbias_asm(int pair, const uint8_t* at, const uint8_t* b, const int8_t*
   const uint8_t* pb = b + n0;
   size_t lda = M, lda2 = 2 * M, lda3 = 3 * M, lda4 = 4 * M;
   size_t ldb = N, ldb2 = 2 * N, ldb3 = 3 * N, ldb4 = 4 * N;
-  size_t nst = N * sizeof(uint32_t), four = 4, t0, t1, t2;
-  cfg_mm(cfg, te, 4);
+  size_t nst = N * sizeof(uint32_t), tkn = VME_TK, t0, t1, t2;
+  cfg_mm(cfg, te, 4);  // the bias step: tk = 4
   if (pair) { VME_VTZERO(2); VME_VTZERO(3); } else { VME_VTZERO(0); VME_VTZERO(1); }
   load_bias_step(bd + n0, N);
   size_t k0 = 0;  // first row of the next step to load
-  for (; k0 + 4 <= K; k0 += 4) {
+  for (; k0 + VME_TK <= K; k0 += VME_TK) {
     size_t stop = d->left > per ? d->left - per : 0;
     if (pair) KBIAS_ASM_STEP("x17", "x25"); else KBIAS_ASM_STEP("x1", "x9");
   }
-  *cfg = 4;  // the asm steps leave e8w4 with tk = 4
-  // the last loaded step: full (or the bias step, if K < 4)
+  *cfg = k0 ? VME_TK : 4;  // the asm steps leave tk = VME_TK; with none, the bias step's 4
+  // the last loaded step: full (or the bias step, if K < VME_TK)
   if (pair) VME_MM_S_S(2, 0, 16); else VME_MM_S_S(0, 0, 16);
   if (pair) VME_MM_S_S(3, 8, 16); else VME_MM_S_S(1, 8, 16);
   if (k0 < K) {
@@ -612,7 +640,7 @@ block_2x1_kbias_asm(int pair, const uint8_t* at, const uint8_t* b, const int8_t*
 static void vme_gemm_2x1_kbias_dbuf_asm(uint32_t* c, const uint8_t* at, const uint8_t* b,
                                         const int32_t* bias, size_t M, size_t N, size_t K, size_t te) {
   (void)bias;  // the bias step reads its digit rows (bias_dig), made from bias in main
-  size_t steps = (K + 3) / 4 + 1;    // the bias step, then the k-steps
+  size_t steps = (K + VME_TK - 1) / VME_TK + 1;    // the bias step, then the k-steps
   size_t per = (2 * te + steps - 1) / steps;
   per += per & 1;                    // rows go in pairs, one per chain
   int cfg = CFG_NONE;
@@ -681,15 +709,22 @@ static inline void drain2_start(drain2_t* d, uint32_t* c, size_t tile, size_t te
   d->left = te;
 }
 
-// (under e32w1) n more rows of one tile, n even, two at a time into v24 and v28
+// (under e32w1) n more rows of one tile, two at a time into v24 and v28 (an odd
+// last one alone: the pk kernels' one-pair slots can leave an odd count)
 static inline __attribute__((always_inline)) void drain_tile2(uint32_t** dst, size_t* tss, size_t n, size_t N) {
-  for (size_t i = 0; i < n; i += 2) {
+  for (size_t i = 0; i + 1 < n; i += 2) {
     VME_VTMV_V_T(24, *tss);
     VME_VTMV_V_T(28, *tss + 1);
     asm volatile("vse32.v v24, (%0)" : : "r"(*dst) : "memory");
     asm volatile("vse32.v v28, (%0)" : : "r"(*dst + N) : "memory");
     *tss += 2;
     *dst += 2 * N;
+  }
+  if (n & 1) {
+    VME_VTMV_V_T(24, *tss);
+    asm volatile("vse32.v v24, (%0)" : : "r"(*dst) : "memory");
+    *tss += 1;
+    *dst += N;
   }
 }
 
@@ -840,12 +875,198 @@ ILV_ASM_VARIANT(2)
 ILV_ASM_VARIANT(4)
 
 // ---------------------------------------------------------------------------
+// Packed operands ("pk"): the bias-in-matmul kernel with fewer instructions per
+// k-step, for configs where the frontend sets the pace (VLEN/DLEN = 2: a k-step
+// is only 32 OPU cycles).
+//  - A^T is packed once (pack_a, in main; like the bias digits, it would be
+//    prepared when a layer is loaded) so a k-step's 4 rows of both tiles of a
+//    2te x te block are contiguous: one vl8re8.v loads them, the upper tile's
+//    rows into the even registers of the group, the lower tile's into the odd
+//    ones (the lower sf.mm's vs2 is the group's base + 1). A block's step 0,
+//    the bias step, is its constant A rows (1, 1, -128, -128), packed the same
+//    way, so it's a load too.
+//  - Operands are double-buffered by step parity: A in v0-v7 / v8-v15, B (4
+//    vle8 per step) in the even / odd registers of v16-v23. Each step loads the
+//    operands of the step after next into the buffers it just consumed, so the
+//    loads don't wait behind the next sf.mm.
+//  - The readout goes in slots of u row pairs (row r of the drained block's
+//    upper and lower tiles, into v24 / v28), fully unrolled, every g steps to
+//    cover the block. The countdown to the next slot is kept in the asm, and the
+//    step loop is unrolled by two (even / odd buffers), so a step without a slot
+//    is its two sf.mm, its 10 loads and ~3 instructions of bookkeeping.
+#define PK_STEPS_MAX ((K_DIM + 3) / 4 + 1)       // the bias step, then the k-steps
+#define PK_BYTES (MAX_M * 4 * PK_STEPS_MAX)      // per m-block of 2te rows: PK_STEPS_MAX * 8te bytes
+static uint8_t* apk;                             // packed A^T (pack_a); set in main
+
+static void pack_a(uint8_t* pk, const uint8_t* at, size_t M, size_t te) {
+  size_t step = 8 * te;
+  for (size_t m0 = 0; m0 < M; m0 += 2 * te) {
+    uint8_t* blk = pk + (m0 / (2 * te)) * PK_STEPS_MAX * step;
+    for (size_t i = 0; i < 4 * te; i++) { blk[i] = 1; blk[4 * te + i] = (uint8_t)-128; }
+    for (size_t st = 1; st < PK_STEPS_MAX; st++)
+      for (size_t k = 0; k < 4; k++) {
+        size_t row = 4 * (st - 1) + k;
+        uint8_t* dst = blk + st * step + k * 2 * te;
+        for (size_t j = 0, vl; j < 2 * te; j += vl) {
+          vl = __riscv_vsetvl_e8m8(2 * te - j);
+          __riscv_vse8_v_u8m8(dst + j, row < K_DIM ? __riscv_vle8_v_u8m8(at + row * M + m0 + j, vl)
+                                                   : __riscv_vmv_v_x_u8m8(0, vl), vl);
+        }
+      }
+  }
+}
+
+#define PK_MM(UP, DN, AU, AD, B)                                                              \
+    ".insn r 0x77, 0, 0x79, " UP ", " B ", " AU "\n\t"                                       \
+    ".insn r 0x77, 0, 0x79, " DN ", " B ", " AD "\n\t"
+#define PK_MM0(UP, DN) PK_MM(UP, DN, "x0", "x1", "x16")   // even steps: A v0-v7, B v16, v18, ..
+#define PK_MM1(UP, DN) PK_MM(UP, DN, "x8", "x9", "x17")   // odd steps:  A v8-v15, B v17, v19, ..
+#define PK_LOAD(VA, VB0, VB1, VB2, VB3)                                                       \
+    "add %[t0], %[pb], %[ldb]\n\t"                                                            \
+    "vl8re8.v " VA ", (%[pa])\n\t"   "add %[t1], %[t0], %[ldb]\n\t"                           \
+    "vle8.v " VB0 ", (%[pb])\n\t"    "add %[t2], %[t1], %[ldb]\n\t"                           \
+    "vle8.v " VB1 ", (%[t0])\n\t"    "add %[pa], %[pa], %[astep]\n\t"                         \
+    "vle8.v " VB2 ", (%[t1])\n\t"    "add %[pb], %[pb], %[ldb4]\n\t"                          \
+    "vle8.v " VB3 ", (%[t2])\n\t"
+#define PK_LD0 PK_LOAD("v0", "v16", "v18", "v20", "v22")
+#define PK_LD1 PK_LOAD("v8", "v17", "v19", "v21", "v23")
+#define PK_PAIR                                                                               \
+    ".insn r 0x57, 6, 0x21, x24, %[tssu], x31\n\t"                /* sf.vtmv.v.t v24 */       \
+    ".insn r 0x57, 6, 0x21, x28, %[tssl], x31\n\t"                /* sf.vtmv.v.t v28 */       \
+    "addi %[tssu], %[tssu], 1\n\t"                                                            \
+    "vse32.v v24, (%[dstu])\n\t"                                                              \
+    "addi %[tssl], %[tssl], 1\n\t"                                                            \
+    "vse32.v v28, (%[dstl])\n\t"                                                              \
+    "add %[dstu], %[dstu], %[nst]\n\t"                                                        \
+    "add %[dstl], %[dstl], %[nst]\n\t"
+#define PK_PAIRS_1 PK_PAIR
+#define PK_PAIRS_2 PK_PAIR PK_PAIR
+#define PK_PAIRS_4 PK_PAIR PK_PAIR PK_PAIR PK_PAIR
+// -DPK_MTYPE_ONCE: each slot issues its sf.msetmtypei once instead of twice. The
+// RTL derives vlmul from the new SEW (VType.fromUInt), so once is enough there;
+// the double issue is for the Spike behaviour vme.h describes.
+#ifdef PK_MTYPE_ONCE
+#define PK_MTYPE(T) ".insn 4, " T "\n\t"
+#else
+#define PK_MTYPE(T) ".insn 4, " T "\n\t" ".insn 4, " T "\n\t"
+#endif
+#define PK_SLOT(PAIRS)                                                                        \
+    PK_MTYPE(VME_MSETMTYPEI_E32W1)                                                            \
+    ".insn r 0x57, 7, 0x44, x0, %[te], x0\n\t"                    /* sf.msettn te */          \
+    PAIRS                                                                                     \
+    PK_MTYPE(VME_MSETMTYPEI_E8W4A)                                                            \
+    ".insn r 0x57, 7, 0x44, x0, %[te], x0\n\t"                    /* sf.msettn te */          \
+    ".insn r 0x57, 7, 0x44, x0, %[te], x1\n\t"                    /* sf.msettm te */          \
+    ".insn r 0x57, 7, 0x44, x0, %[four], x2\n\t"                  /* sf.msettk 4 */
+// A slot every g steps: cd counts down to it (in the asm), then u pairs if
+// d's block still has rows
+#define PK_SLOT_EVERY_G(U)                                                                    \
+    "addi %[cd], %[cd], -1\n\t"                                                               \
+    "bnez %[cd], 3f\n\t"                                                                      \
+    "mv %[cd], %[g]\n\t"                                                                      \
+    "beqz %[left], 3f\n\t"                                                                    \
+    "addi %[left], %[left], -" #U "\n\t"                                                     \
+    PK_SLOT(PK_PAIRS_##U)                                                                     \
+    "3:\n\t"
+#define PK_DO(BODY)                                                                           \
+  asm volatile(BODY                                                                           \
+    : [pa] "+r"(pa), [pb] "+r"(pb), [dstu] "+r"(d->dstu), [dstl] "+r"(d->dstl),               \
+      [tssu] "+r"(d->tssu), [tssl] "+r"(d->tssl), [cd] "+r"(cd), [left] "+r"(d->left),        \
+      [t0] "=&r"(t0), [t1] "=&r"(t1), [t2] "=&r"(t2)                                          \
+    : [ldb] "r"(ldb), [ldb4] "r"(ldb4), [astep] "r"(astep), [te] "r"(te), [nst] "r"(nst),     \
+      [four] "r"(four), [g] "r"(g)                                                            \
+    : "memory")
+
+// The block (m-block mb, columns n0) into tile pair `pair`, reading out u row
+// pairs of d's block every g steps. `pair` must be a constant.
+#define PK_BLOCK(U)                                                                           \
+static inline __attribute__((always_inline)) void                                             \
+block_pk_u##U(int pair, const uint8_t* b, size_t mb, size_t n0, size_t N, size_t K,           \
+              size_t te, size_t g, int* cfg, drain2_t* d) {                                   \
+  const uint8_t* pa = apk + mb * PK_STEPS_MAX * 8 * te;                                       \
+  const uint8_t* pb = b + n0 + 4 * N;                       /* step 2's B rows: k = 4..7 */   \
+  size_t ldb = N, ldb4 = 4 * N, astep = 8 * te, nst = N * sizeof(uint32_t), four = 4;         \
+  size_t t0, t1, t2;                                                                          \
+  size_t steps = (K + 3) / 4 + 1;                                                             \
+  size_t cd = g;                                            /* steps to the next slot */      \
+  cfg_mm(cfg, te, 4);                                                                         \
+  if (pair) { VME_VTZERO(2); VME_VTZERO(3); } else { VME_VTZERO(0); VME_VTZERO(1); }          \
+  /* steps 0 (the bias step) and 1 (k = 0..3) */                                              \
+  asm volatile("vl8re8.v v0, (%0)" : : "r"(pa) : "memory");                                   \
+  VME_LOAD_ROW("v16", bias_dig + n0);         VME_LOAD_ROW("v18", bias_dig + N + n0);         \
+  VME_LOAD_ROW("v20", bias_dig + 2 * N + n0); VME_LOAD_ROW("v22", bias_dig + 3 * N + n0);     \
+  asm volatile("vl8re8.v v8, (%0)" : : "r"(pa + astep) : "memory");                           \
+  VME_LOAD_ROW("v17", b + n0);         VME_LOAD_ROW("v19", b + N + n0);                       \
+  VME_LOAD_ROW("v21", b + 2 * N + n0); VME_LOAD_ROW("v23", b + 3 * N + n0);                   \
+  pa += 2 * astep;                                                                            \
+  size_t j = 0;                                                                               \
+  /* pairs of steps (even, odd) that both load the step after next */                         \
+  for (; j + 3 < steps; j += 2) {                                                             \
+    if (pair) {                                                                               \
+      PK_DO(PK_MM0("x17", "x25") PK_LD0 PK_SLOT_EVERY_G(U));                                  \
+      PK_DO(PK_MM1("x17", "x25") PK_LD1 PK_SLOT_EVERY_G(U));                                  \
+    } else {                                                                                  \
+      PK_DO(PK_MM0("x1", "x9") PK_LD0 PK_SLOT_EVERY_G(U));                                    \
+      PK_DO(PK_MM1("x1", "x9") PK_LD1 PK_SLOT_EVERY_G(U));                                    \
+    }                                                                                         \
+  }                                                                                           \
+  /* the last 2-3 steps: loads only while there's a step after next; a partial */             \
+  /* last k-step (K % 4 rows) takes its tk */                                                 \
+  for (; j < steps; j++) {                                                                    \
+    int pre = j + 2 < steps;                                                                  \
+    if (j == steps - 1 && (K & 3)) vme_vsettk(K & 3);                                         \
+    if (j & 1) {                                                                              \
+      if (pre) { if (pair) PK_DO(PK_MM1("x17", "x25") PK_LD1 PK_SLOT_EVERY_G(U));             \
+                 else      PK_DO(PK_MM1("x1", "x9") PK_LD1 PK_SLOT_EVERY_G(U)); }             \
+      else     { if (pair) PK_DO(PK_MM1("x17", "x25") PK_SLOT_EVERY_G(U));                    \
+                 else      PK_DO(PK_MM1("x1", "x9") PK_SLOT_EVERY_G(U)); }                    \
+    } else {                                                                                  \
+      if (pre) { if (pair) PK_DO(PK_MM0("x17", "x25") PK_LD0 PK_SLOT_EVERY_G(U));             \
+                 else      PK_DO(PK_MM0("x1", "x9") PK_LD0 PK_SLOT_EVERY_G(U)); }             \
+      else     { if (pair) PK_DO(PK_MM0("x17", "x25") PK_SLOT_EVERY_G(U));                    \
+                 else      PK_DO(PK_MM0("x1", "x9") PK_SLOT_EVERY_G(U)); }                    \
+    }                                                                                         \
+  }                                                                                           \
+  /* a slot leaves tk = 4; without one, a partial last step leaves its tk */                  \
+  *cfg = (K & 3) ? CFG_NONE : 4;                                                              \
+}                                                                                             \
+static void vme_gemm_2x1_kbias_pk_u##U(uint32_t* c, const uint8_t* at, const uint8_t* b,      \
+                                       const int32_t* bias, size_t M, size_t N, size_t K,     \
+                                       size_t te) {                                           \
+  (void)at; (void)bias;  /* A^T as packed in apk, the bias as its digit rows (main) */        \
+  size_t steps = (K + 3) / 4 + 1;                                                             \
+  size_t slots = te / U;                                    /* to cover a block's rows */     \
+  size_t g = steps / slots ? steps / slots : 1;                                               \
+  int cfg = CFG_NONE;                                                                         \
+  drain2_t d = { c, c, 0, 0, 0 };                           /* nothing to read out yet */     \
+  size_t blk = 0;                                                                             \
+  for (size_t m0 = 0; m0 < M; m0 += 2 * te) {                                                 \
+    for (size_t n0 = 0; n0 < N; n0 += te, blk++) {                                            \
+      if (blk & 1) block_pk_u##U(1, b, m0 / (2 * te), n0, N, K, te, g, &cfg, &d);             \
+      else         block_pk_u##U(0, b, m0 / (2 * te), n0, N, K, te, g, &cfg, &d);             \
+      if (d.left) {                                         /* what the slots didn't get to */\
+        cfg_mv(&cfg, te);                                                                     \
+        drain2_rest(&d, N);                                                                   \
+      }                                                                                       \
+      drain2_start(&d, c + m0 * N + n0, 2 * (blk & 1), te, N);                                \
+    }                                                                                         \
+  }                                                                                           \
+  cfg_mv(&cfg, te);                                                                           \
+  drain2_rest(&d, N);                                                                         \
+  VME_VTDISCARD();                                                                            \
+}
+PK_BLOCK(1)
+PK_BLOCK(2)
+PK_BLOCK(4)
+
+// ---------------------------------------------------------------------------
 
 // -DVME_TCM_BASE=<addr>: put arrays in the core's tightly coupled memory (e.g.
 // 0x70000000, shuttle's WithTCM), so their accesses stay out of the L2 --
 // -DVME_TCM_ARRAYS=<mask> says which: 1 A^T, 2 B, 4 C (default 3, the operands).
-// They're packed from the base in that order, A^T and B at their K_DIM sizes and
-// C at its run's M*N, which main checks against -DVME_TCM_SIZE (default 256 KB).
+// They're packed from the base in that order, A^T (with the pk kernels' packed
+// copy of it right after) and B at their K_DIM sizes and C at its run's M*N,
+// which main checks against -DVME_TCM_SIZE (default 256 KB).
 #ifdef VME_TCM_BASE
 #ifndef VME_TCM_ARRAYS
 #define VME_TCM_ARRAYS 3
@@ -856,12 +1077,15 @@ ILV_ASM_VARIANT(4)
 #else
 #define VME_TCM_ARRAYS 0
 #endif
-#define TCM_OFF_B ((VME_TCM_ARRAYS & 1) ? K_DIM * MAX_M : 0)
+#define TCM_OFF_APK ((VME_TCM_ARRAYS & 1) ? K_DIM * MAX_M : 0)    // the packed A^T, with A^T
+#define TCM_OFF_B ((VME_TCM_ARRAYS & 1) ? K_DIM * MAX_M + PK_BYTES : 0)
 #define TCM_OFF_C (TCM_OFF_B + ((VME_TCM_ARRAYS & 2) ? K_DIM * MAX_N : 0))
 #if VME_TCM_ARRAYS & 1
 static uint8_t* const at = (uint8_t*)(VME_TCM_BASE);                       // A^T, k-major: at[k*M + m]
+static uint8_t* const apk_mem = (uint8_t*)(VME_TCM_BASE) + TCM_OFF_APK;
 #else
 static uint8_t at[K_DIM * MAX_M] __attribute__((aligned(64)));
+static uint8_t apk_mem[PK_BYTES] __attribute__((aligned(64)));
 #endif
 #if VME_TCM_ARRAYS & 2
 static uint8_t* const bm = (uint8_t*)(VME_TCM_BASE) + TCM_OFF_B;           // B, k-major:   bm[k*N + n]
@@ -927,6 +1151,10 @@ static struct {
   // ... with a readout slot after each sf.mm, h rows per tile per k-step
   { "vme_gemm_2x1_kbias_ilv_asm_h2", vme_gemm_2x1_kbias_ilv_asm_h2 },
   { "vme_gemm_2x1_kbias_ilv_asm_h4", vme_gemm_2x1_kbias_ilv_asm_h4 },
+  // ... with A^T packed (one load per k-step), double-buffered operands, slots of u row pairs
+  { "vme_gemm_2x1_kbias_pk_u1", vme_gemm_2x1_kbias_pk_u1 },
+  { "vme_gemm_2x1_kbias_pk_u2", vme_gemm_2x1_kbias_pk_u2 },
+  { "vme_gemm_2x1_kbias_pk_u4", vme_gemm_2x1_kbias_pk_u4 },
 };
 #define N_VARIANTS (sizeof(variants) / sizeof(variants[0]))
 
@@ -964,6 +1192,8 @@ int main(void) {
   for (size_t i = 0; i < (size_t)K_DIM * N; i++) bm[i] = (uint8_t)lcg();
   for (size_t j = 0; j < N; j++) c_bias[j] = (int32_t)(lcg() & 0xffff) - 0x8000;
   bias_digits(bias_dig, c_bias, N);   // the kbias kernels' bias step operands
+  apk = apk_mem;
+  pack_a(apk, at, M, te);             // the pk kernels' A^T
 
 #ifndef VERIFY
 #define VERIFY 1
