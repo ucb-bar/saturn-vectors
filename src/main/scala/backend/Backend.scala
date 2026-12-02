@@ -579,7 +579,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   for (vxs <- flat_vxs) {
     vxs.io.acc_valid := false.B
     if (vxs.usesAcc) {
-      when (vxs.io.vat === vps.io.vat && vxs.io.busy) {
+      when (vxs.io.vat === vps.io.vat && vxs.io.busy && vps.io.busy) {
         vps.io.acc_data.ready := vxs.io.acc_ready
         vxs.io.acc_valid := vps.io.acc_data.valid
         when (vxs.io.iss.fire && vxs.io.iss.bits.tail) {
@@ -609,7 +609,11 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
 
   clearVat(vls.io.iss.fire && vls.io.iss.bits.tail, vls.io.iss.bits.vat)
   clearVat(vss.io.iss.fire && vss.io.iss.bits.tail, vss.io.iss.bits.vat)
-  vxs.flatten.foreach(xs => clearVat(xs.io.iss.fire && xs.io.iss.bits.tail, xs.io.iss.bits.vat))
+  if (vParams.pipelinedVatClear) {
+    flat_vxus.foreach(xu => clearVat(xu.io.completed.valid, xu.io.completed.bits))
+  } else {
+    vxs.flatten.foreach(xs => clearVat(xs.io.iss.fire && xs.io.iss.bits.tail, xs.io.iss.bits.vat))
+  }
   vos.foreach { vos =>
     clearVat(vos.io.iss.fire && vos.io.tail, vos.io.vat)
   }
