@@ -9,7 +9,7 @@ import freechips.rocketchip.tile._
 import saturn.common._
 import saturn.insns._
 
-class FMAPipeIO(implicit p: Parameters) extends Bundle {
+class FMAPipeIO(scaledMode: Boolean = false)(implicit p: Parameters) extends Bundle {
   val valid = Input(Bool())
   val frm = Input(UInt(3.W))
   val addsub = Input(Bool())
@@ -24,13 +24,16 @@ class FMAPipeIO(implicit p: Parameters) extends Bundle {
   val a = Input(UInt(64.W))
   val b = Input(UInt(64.W))
   val c = Input(UInt(64.W))
+  // Scaled mode: per 8-bit position, the scale
+  // codes of a, b, c and the result (128 where not a block)
+  val scale = if (scaledMode) Some(Input(Vec(8, Vec(4, UInt(8.W))))) else None
 
   val out = Output(UInt(64.W))
   val exc = Output(Vec(8, UInt(5.W)))
 }
 
-abstract class FMAPipe()(implicit p: Parameters) extends FPUModule()(p) {
-  val io = IO(new FMAPipeIO)
+abstract class FMAPipe(scaledMode: Boolean = false)(implicit p: Parameters) extends FPUModule()(p) {
+  val io = IO(new FMAPipeIO(scaledMode))
 }
 
 class TandemFMAPipe(depth: Int, buildFP64: Boolean, mxFPFMA: Boolean)(implicit p: Parameters) extends FMAPipe()(p) {
@@ -175,8 +178,27 @@ class MulAddRecFNPipeUnrounded(latency: Int, expWidth: Int, sigWidth: Int) exten
   io.invalidExc     := Pipe(valid_stage0, mulAddRecFNToRaw_postMul.io.invalidExc, round_regs).bits
 }
 
-class SegmentedFMAPipe(depth: Int, buildFP64: Boolean, mxFPFMA: Boolean, p3109: Option[P3109Formats])(implicit p: Parameters) extends FMAPipe()(p) {
+class SegmentedFMAPipe(depth: Int, buildFP64: Boolean, mxFPFMA: Boolean, p3109: Option[P3109Formats])(implicit p: Parameters) extends FMAPipe(p3109.exists(_.block))(p) {
   require (depth >= 4)
+  // Scaled mode (docs/scaled-mode.md): every lane has an exponent of at least
+  // 10 bits, enough for a scaled 8-bit operand (2^-270 to 2^269), and applies
+  // the scales by adding to the operands' exponents, before its one rounding
+  val scaledMode = p3109.exists(_.block)
+  def laneType(t: FType) = if (scaledMode && t.exp < 10) FType(10, t.sig) else t
+  // x times scale code `code`, its exponent also moved by `off` (P3109
+  // omegaBlockDecode, 5.4.1): NaN scale, or zero scale times Inf or NaN, gives
+  // NaN; zero scale otherwise gives zero
+  def scaleRec(x: UInt, code: UInt, off: SInt, t: FType): UInt = {
+    val sign = x(t.exp + t.sig)
+    val exp = x(t.exp + t.sig - 1, t.sig - 1)
+    val isZero = exp(t.exp, t.exp - 2) === 0.U
+    val isSpecial = exp(t.exp, t.exp - 1).andR
+    val qnan = Cat(0.U(1.W), 7.U(3.W), 0.U((t.exp - 2).W), 1.U(1.W), 0.U((t.sig - 2).W))
+    val moved = Cat(sign, (exp.zext + P3109Scale.exponent(code) + off)(t.exp, 0), x(t.sig - 2, 0))
+    Mux(code === 255.U || (code === 0.U && isSpecial), qnan,
+      Mux(code === 0.U, Cat(sign, 0.U((t.exp + t.sig).W)),
+        Mux(isZero || isSpecial, x, moved)))
+  }
 
   val out_eew_pipe = Pipe(io.valid, io.out_eew, depth-1)
   val out_altfmt = Mux(io.widen, io.out_eew === 1.U, io.altfmt)
@@ -312,17 +334,18 @@ class SegmentedFMAPipe(depth: Int, buildFP64: Boolean, mxFPFMA: Boolean, p3109: 
     FType.D -> 0, FType.S -> 0, FType.H -> 0, MXFType.BF16 -> 0, MXFType.E5M3 -> 0
   )) { (counts, fma_type) => {
     val usedFor = ftype_used_for(fma_type)
+    val lane_type = laneType(fma_type)
     val fma_valid = usedFor.map(valid_signals(_)).foldLeft(0.U)(_|_).asBool
     val s1_valid = RegNext(fma_valid, false.B)
-    val fma = Module(new MulAddRecFNPipeUnrounded(depth-2, fma_type.exp, fma_type.sig))
+    val fma = Module(new MulAddRecFNPipeUnrounded(depth-2, lane_type.exp, lane_type.sig))
     fma.io.validin      := s1_valid
     fma.io.op           := Mux(s1_valid, s1_op, 0.U)
     fma.io.roundingMode := Mux(s1_valid, s1_frm, 0.U)
     fma.io.detectTininess := hardfloat.consts.tininess_afterRounding
 
-    val a = Wire(UInt(fma_type.recodedWidth.W))
-    val b = Wire(UInt(fma_type.recodedWidth.W))
-    val c = Wire(UInt(fma_type.recodedWidth.W))
+    val a = Wire(UInt(lane_type.recodedWidth.W))
+    val b = Wire(UInt(lane_type.recodedWidth.W))
+    val c = Wire(UInt(lane_type.recodedWidth.W))
 
     a := DontCare
     b := DontCare
@@ -340,8 +363,8 @@ class SegmentedFMAPipe(depth: Int, buildFP64: Boolean, mxFPFMA: Boolean, p3109: 
 
       val select_a = io.a_eew === cond._1 && (cond._2 || a_altfmt === cond._3)
       val in_a = recoded_in(data_type)._1(index)
-      val (wide_a, wide_a_invalid) = if (data_type != fma_type) {
-        widen(in_a, data_type, fma_type, select_a)
+      val (wide_a, wide_a_invalid) = if (data_type != lane_type) {
+        widen(in_a, data_type, lane_type, select_a)
       } else {
         (in_a, false.B)
       }
@@ -352,8 +375,8 @@ class SegmentedFMAPipe(depth: Int, buildFP64: Boolean, mxFPFMA: Boolean, p3109: 
 
       val select_b = io.b_eew === cond._1 && (cond._2 || b_altfmt === cond._3)
       val in_b = recoded_in(data_type)._2(index)
-      val (wide_b, wide_b_invalid) = if (data_type != fma_type) {
-        widen(in_b, data_type, fma_type, select_b)
+      val (wide_b, wide_b_invalid) = if (data_type != lane_type) {
+        widen(in_b, data_type, lane_type, select_b)
       } else {
         (in_b, false.B)
       }
@@ -364,8 +387,8 @@ class SegmentedFMAPipe(depth: Int, buildFP64: Boolean, mxFPFMA: Boolean, p3109: 
 
       val select_c = io.c_eew === cond._1 && (cond._2 || c_altfmt === cond._3)
       val in_c = recoded_in(data_type)._3(index)
-      val (wide_c, wide_c_invalid) = if (data_type != fma_type) {
-        widen(in_c, data_type, fma_type, select_c)
+      val (wide_c, wide_c_invalid) = if (data_type != lane_type) {
+        widen(in_c, data_type, lane_type, select_c)
       } else {
         (in_c, false.B)
       }
@@ -377,17 +400,26 @@ class SegmentedFMAPipe(depth: Int, buildFP64: Boolean, mxFPFMA: Boolean, p3109: 
       val select_out = out_select(data_type)
       if (data_type == MXFType.E5M3){
         val (out_bits, exc_flags) = p3109 match {
-          case Some(f) => rawUnroundedToP3109(fma_type, fma.io.out, invalidExc, out_altfmt_pipe.bits, frm_pipe.bits, f)
-          case None    => rawUnroundedToFp8(fma_type, fma.io.out, invalidExc, out_altfmt_pipe.bits, frm_pipe.bits, false.B)
+          case Some(f) => rawUnroundedToP3109(lane_type, fma.io.out, invalidExc, out_altfmt_pipe.bits, frm_pipe.bits, f)
+          case None    => rawUnroundedToFp8(lane_type, fma.io.out, invalidExc, out_altfmt_pipe.bits, frm_pipe.bits, false.B)
         }
 
+        // scaled mode: a zero or NaN result scale (P3109 5.4.2)
+        val res_bits = io.scale match {
+          case Some(sv) =>
+            val sr = Pipe(io.valid, sv(index)(3), depth-1).bits
+            // NaN from the unrounded result: in the finite domain an overflow also rounds to NaN
+            val z_nan = fma.io.out.isNaN || invalidExc
+            Mux(sr === 255.U, "h80".U(8.W), Mux(sr === 0.U && !z_nan, 0.U(8.W), out_bits))
+          case None => out_bits
+        }
         when (select_out) {
-          out(data_type)(index) := Pipe(fma.io.validout, out_bits, depth-4).bits
+          out(data_type)(index) := Pipe(fma.io.validout, res_bits, depth-4).bits
           exc(data_type).slice(index * ftype_exc_lanes(data_type), (index + 1) * ftype_exc_lanes(data_type)).foreach { _ := Pipe(fma.io.validout, exc_flags, depth-4).bits }
         }
       }
       else {
-        val narrower = Module(new hardfloat.RoundAnyRawFNToRecFN(fma_type.exp, fma_type.sig + 2, data_type.exp, data_type.sig, 0))
+        val narrower = Module(new hardfloat.RoundAnyRawFNToRecFN(lane_type.exp, lane_type.sig + 2, data_type.exp, data_type.sig, 0))
         narrower.io.in := fma.io.out
         narrower.io.roundingMode := frm_pipe.bits
         narrower.io.detectTininess := hardfloat.consts.tininess_afterRounding
@@ -401,9 +433,20 @@ class SegmentedFMAPipe(depth: Int, buildFP64: Boolean, mxFPFMA: Boolean, p3109: 
       }
     }
 
-    fma.io.a := RegEnable(a, fma_valid)
-    fma.io.b := RegEnable(Mux(io.addsub, 1.U << (fma_type.ieeeWidth - 1), b), fma_valid)
-    fma.io.c := RegEnable(Mux(io.mul, (a ^ b) & (1.U << fma_type.ieeeWidth), c), fma_valid)
+    // scaled mode: lane k computes 8-bit position k's element. With e(x) the
+    // scale exponent of operand x (0 if not a block) and er the result block's
+    // (0 for a BF16 result, or a zero or NaN result scale):
+    //   Z / 2^er = (a 2^(e(a) - er)) (b 2^e(b)) + c 2^(e(c) - er)
+    val (sa, sb, sc) = io.scale match {
+      case Some(sv) =>
+        val s = sv(counts(MXFType.E5M3))
+        val er = Mux(io.out_eew =/= 0.U || s(3) === 0.U || s(3) === 255.U, 0.S, P3109Scale.exponent(s(3)))
+        (scaleRec(a, s(0), 0.S - er, lane_type), scaleRec(b, s(1), 0.S, lane_type), scaleRec(c, s(2), 0.S - er, lane_type))
+      case None => (a, b, c)
+    }
+    fma.io.a := RegEnable(sa, fma_valid)
+    fma.io.b := RegEnable(Mux(io.addsub, 1.U << (lane_type.ieeeWidth - 1), sb), fma_valid)
+    fma.io.c := RegEnable(Mux(io.mul, (sa ^ sb) & (1.U << lane_type.ieeeWidth), sc), fma_valid)
     counts.map { case (key, value) => (key, if (usedFor.contains(key)) value + 1 else value) }
   }}
 
@@ -419,7 +462,7 @@ class SegmentedFMAPipe(depth: Int, buildFP64: Boolean, mxFPFMA: Boolean, p3109: 
   // result of an operation with an 8-bit operand (8-bit operations widen only
   // to BF16); operations on BF16 or wider operands keep IEEE's signed zero.
   if (p3109.isDefined) {
-    val in8_pipe = Pipe(io.valid, io.a_eew === 0.U || io.b_eew === 0.U, depth-1).bits
+    val in8_pipe = Pipe(io.valid, io.a_eew === 0.U || io.b_eew === 0.U || io.c_eew === 0.U, depth-1).bits
     when (out_select(MXFType.BF16) && in8_pipe) {
       io.out := VecInit(out(MXFType.BF16).map(x => Mux(x(14, 0) === 0.U, 0.U(16.W), x))).asUInt
     }
@@ -601,6 +644,24 @@ class FPFMAPipe(depth: Int, elementwiseFP64: Boolean, segmentedFPFMA: Boolean, m
     fma_pipe.io.valid := io.pipe(0).valid
     fma_pipe.io.frm := io.pipe(0).bits.frm
     fma_pipe.io.op := fmaCmd
+
+    // Scaled mode: position k of segment i is element 8i + k of the group, or
+    // 4i + k/2 for a BF16 result (8-bit sources sit in the low byte of each
+    // 16-bit slot). a: vs2 (vd for vfmadd and kin); b: vs1 (1 for adds); c: vd
+    // (vs2 when swapped, vs1 for adds, 0 for multiplies)
+    fma_pipe.io.scale.foreach { sv =>
+      val in = io.pipe(0).bits
+      val fma = ctrl.bool(FPMul) && ctrl.bool(FPAdd)
+      val swap = fma && ctrl.bool(FPSwapVdV2)
+      for (k <- 0 until 8) {
+        val e = Mux(vd_eew =/= 0.U, eidx + (4 * i + k / 2).U, eidx + (8 * i + k).U)
+        def scaleOf(en: Bool, data: UInt) = Mux(en, extractElem(data, 0.U, e >> in.scale_lg.get)(7, 0), 128.U(8.W))
+        val s1 = scaleOf(in.scaled_vs1.get, in.rvs1_scale.get)
+        val s2 = scaleOf(in.scaled_vs2.get, in.rvs2_scale.get)
+        val sd = scaleOf(in.scaled_vd.get, in.rvd_scale.get)
+        sv(k) := VecInit(Mux(swap, sd, s2), s1, Mux(fma, Mux(swap, s2, sd), s1), sd)
+      }
+    }
 
     fma_pipe.io
   }

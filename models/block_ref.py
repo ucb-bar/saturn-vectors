@@ -47,14 +47,15 @@ def convert_from_block(code, scale, precision, finite,
     if S == 0.0:
         if math.isinf(X):
             return canonical_nan(BF16)       # Multiply(Inf, 0) -> NaN
-        # Zero absorbs, but keeps the element's sign: BF16 has a signed zero.
-        return encode_float(BF16, math.copysign(0.0, X))
+        # Zero absorbs. P3109 has a single zero, which it writes in an
+        # external format such as BF16 as +0 (4.8.2).
+        return encode_float(BF16, 0.0)
 
     Z = X * S
     r = round_float(BF16, Z, rnd=rnd)
     if math.isnan(r):
         return canonical_nan(BF16)
-    return encode_float(BF16, r)
+    return encode_float(BF16, 0.0 if r == 0 else r)
 
 
 def convert_to_block(bits, scale, precision, finite,

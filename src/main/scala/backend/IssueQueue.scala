@@ -33,12 +33,20 @@ class IssueQueue(depth: Int, nSeqs: Int)(implicit p: Parameters) extends CoreMod
       val vd_arch_mask  = get_arch_mask(e.bits.rd , vd_lmul )
       val vs1_arch_mask = get_arch_mask(e.bits.rs1, vs1_lmul)
       val vs2_arch_mask = get_arch_mask(rs2       , vs2_lmul)
-      h.bits.rintent := Seq(
+      // scaled mode: the scale registers, read but never written (a group of
+      // LMUL registers after each block operand's data group)
+      val sc_lmul = scaleLmul(e.bits.vconfig.vtype)
+      val scale_reads = if (vParams.scaledMode) Seq(
+        (e.bits.scaled_vs1, get_arch_mask(scaleRegOf(e.bits.rs1, sc_lmul), sc_lmul)),
+        (e.bits.scaled_vs2, get_arch_mask(scaleRegOf(rs2, sc_lmul), sc_lmul)),
+        (e.bits.scaled_vd , get_arch_mask(scaleRegOf(e.bits.rd, sc_lmul), sc_lmul))
+      ) else Nil
+      h.bits.rintent := (Seq(
         (e.bits.renv1, vs1_arch_mask),
         (e.bits.renv2, vs2_arch_mask),
         (e.bits.renvd, vd_arch_mask),
         (e.bits.renvm, 1.U)
-      ).map(t => Mux(t._1, t._2, 0.U)).reduce(_|_)
+      ) ++ scale_reads).map(t => Mux(t._1, t._2, 0.U)).reduce(_|_)
       h.bits.wintent := Mux(e.bits.wvd, vd_arch_mask, 0.U)
     }
   } else {

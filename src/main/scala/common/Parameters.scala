@@ -74,8 +74,10 @@ object VectorParams {
   )
 
   // p3109BlockParams:
-  // Same as p3109Params, with block scale factors in the conversion unit.
-  // Every lane gets scale 2^0 until the ISA can deliver one.
+  // Same as p3109Params, with scaled mode (vtype bit 11, log2 of the elements
+  // per scale byte in bits 14:12, VTypeFmtBits = 6): in FPConv and the FMA, an
+  // 8-bit operand in vN is a block whose Binary8p1uf scales are in vN+1
+  // (docs/scaled-mode.md).
   def p3109BlockParams = p3109Params.copy(
     p3109 = Some(P3109Formats(block = true))
   )
@@ -103,6 +105,13 @@ object VectorParams {
   // Same as opuMxParams, with IEEE P3109 binary8p4/binary8p3 in place of OCP FP8
   def opuP3109Params = opuMxParams.copy(
     p3109 = Some(P3109Formats())
+  )
+
+  // opuP3109BlockParams:
+  // Same as opuP3109Params, with scaled mode in FPConv, the FMA and the OPU
+  // (OPFMACC in scaled mode is OPFMACC.S; docs/scaled-mode.md)
+  def opuP3109BlockParams = opuP3109Params.copy(
+    p3109 = Some(P3109Formats(block = true))
   )
 
   // opuP3109FiniteParams:
@@ -388,7 +397,7 @@ object P3109Domain {
 case class P3109Formats(
   p4: P3109Domain = P3109Domain.Extended,
   p3: P3109Domain = P3109Domain.Extended,
-  block: Boolean = false // Block scale factors in FPConv
+  block: Boolean = false // Scaled mode in FPConv and the FMA (vtype bit 11)
 ) {
   def p4Finite = p4 == P3109Domain.Finite
   def p3Finite = p3 == P3109Domain.Finite
@@ -437,6 +446,8 @@ case class VectorParams(
   p3109: Option[P3109Formats] = None, // IEEE P3109 in place of OCP FP8 (FPConv, FMA and OPU)
   useMxOPU: Boolean = false,
   opuFP4: Boolean = false, // P3109 Binary4p2sf in the OPU, as element-format code 6 (VType.fmt_hi)
+  // Scaled mode: scale registers each operand position's scale buffer holds
+  scaleBufRegs: Int = 1,
 
   // for comparisons only
   hazardingMultiplier: Int = 0,
@@ -494,6 +505,16 @@ case class VectorParams(
   // of the FMA pipes with 8-bit operands, only the segmented one reads P3109;
   // the tandem one would read them as OCP FP8
   require(p3109.isEmpty || !useMxFPFMA || useSegmentedFPFMA, "P3109 needs the segmented vector FMA")
+  require(!scaledMode || useMxFPFMA, "scaled mode needs the 8-bit FMA")
+  require(!scaledMode || useSegmentedFPFMA, "scaled mode needs the segmented FMA")
+
+  // Scaled mode (P3109Formats.block): vtype bit 11 marks an instruction as
+  // scaled and bits 14:12 hold log2 of its elements per scale byte, so vtype needs six bits
+  // above altfmt (bits 10:9 being the element-format code's upper bits, used
+  // by opuFP4).
+  def scaledMode = p3109.exists(_.block)
+  require(scaleBufRegs >= 1 && (scaleBufRegs & (scaleBufRegs - 1)) == 0, "scaleBufRegs must be a power of two")
+  def vtypeFmtBits = if (scaledMode) 6 else if (opuFP4) 2 else 0
 }
 
 case object VectorParamsKey extends Field[VectorParams]
@@ -518,6 +539,12 @@ trait HasVectorParams extends HasVectorConsts { this: HasCoreParameters =>
   def dmemTagBits = log2Ceil(vParams.vlifqEntries.max(vParams.vsifqEntries))
   def sgmemTagBits = log2Ceil(vParams.vsgifqEntries)
   def egsPerVReg = vLen / dLen
+  // Scaled mode: the first scale register of a block operand whose data group
+  // starts at r, LMUL 2^lmul: the group after the data, r + 2^lmul
+  def scaleRegOf(r: UInt, lmul: UInt): UInt = (r +& (1.U << lmul))(4, 0)
+  // LMUL of a block operand (8-bit, so EMUL = LMUL), as log2; fractional is 1
+  def scaleLmul(vtype: VType): UInt =
+    Mux(vtype.vlmul_sign, 0.U, vtype.vlmul_mag)
   def egsTotal = (vLen / dLen) * 32
   def vrfBankBits = log2Ceil(vParams.vrfBanking)
   def lsiqIdBits = log2Ceil(vParams.vliqEntries.max(vParams.vsiqEntries))
