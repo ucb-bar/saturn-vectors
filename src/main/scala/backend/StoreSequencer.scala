@@ -41,7 +41,8 @@ class StoreSequencer(implicit p: Parameters) extends Sequencer[StoreDataMicroOp]
     for (i <- 0 until 32) {
       val group = i.U >> iss_inst.emul
       val rd_group = iss_inst.rd >> iss_inst.emul
-      rvd_arch_mask(i) := group >= rd_group && group <= (rd_group + iss_inst.nf)
+      // a whole-register store's emul already spans its nf+1 registers
+      rvd_arch_mask(i) := group >= rd_group && group <= (rd_group + iss_inst.seg_nf)
     }
     rvd_mask := FillInterleaved(egsPerVReg, rvd_arch_mask.asUInt)
     rvm_mask := Mux(!iss_inst.vm, ~(0.U(egsPerVReg.W)), 0.U)
