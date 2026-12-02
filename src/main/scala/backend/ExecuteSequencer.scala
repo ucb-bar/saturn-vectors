@@ -20,6 +20,14 @@ class ExecuteSequencerIO(maxDepth: Int, nFUs: Int)(implicit p: Parameters) exten
 
   val acc_valid = Input(Bool())
   val acc_ready = Output(Bool())
+
+  // Scaled mode: this cycle's reads are scale element groups; for each port
+  // (rvs1, rvs2, rvd) that read one, the backend buffers it in slot
+  // scale_slot. On an issue, scale_slot is the slot holding each port's scales.
+  val scale_fire = Output(Vec(3, Bool()))
+  val scale_slot = Output(Vec(3, UInt(log2Ceil(vParams.scaleBufRegs * (vLen / dLen)).max(1).W)))
+  // every register-file write, to invalidate buffered scales
+  val write_snoop = Input(Vec(2 * vParams.vrfBanking, Valid(UInt(log2Ceil(egsTotal).W))))
 }
 
 class ExecuteSequencer(supported_insns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs: Int)(implicit p: Parameters) extends Sequencer[ExecuteMicroOp]()(p) {
@@ -66,6 +74,25 @@ class ExecuteSequencer(supported_insns: Seq[VectorInstruction], maxPipeDepth: In
   val eidx      = Reg(UInt(log2Ceil(maxVLMax).W))
   val acc_fold  = Reg(Bool())
   val acc_fold_id = Reg(UInt(log2Ceil(dLenB).W))
+  // Scaled mode bookkeeping. Sizes for VLEN 256, dLen 128: a register is
+  // egsPerVReg = 2 element groups of 16 bytes, the register file egsTotal = 64
+  // groups, a group's id is 0..63 = register * 2 + half.
+  // - rsc_mask: one bit per group, set for the scale groups this instruction
+  //   reads; a read hazard while it is in the sequencer.
+  // - Per scale port p (0 vs1, 1 vs2, 2 vd) the backend's scale buffer has
+  //   nScSlots = scaleBufRegs * egsPerVReg slots (2 by default: one register),
+  //   each holding one scale group. sc_tag(p)(s) is the id of the group in
+  //   slot s, valid if sc_tag_valid(p)(s); any slot may hold any group. A slot
+  //   stays valid across instructions until a register-file write to its
+  //   group (write_snoop). With no slot free, a refill replaces slot
+  //   sc_ptr(p), which then advances (round-robin).
+  //   Example: vfncvt v8, v16 at E = 1 reads vd's scales v9, groups 18 and 19;
+  //   after its first issue port 2 holds sc_tag(2) = {18, 19}.
+  val nScSlots  = vParams.scaleBufRegs * egsPerVReg
+  val rsc_mask  = if (vParams.scaledMode) Reg(UInt(egsTotal.W)) else 0.U(egsTotal.W)
+  val sc_tag_valid = RegInit(VecInit(Seq.fill(3)(VecInit(Seq.fill(nScSlots)(false.B)))))
+  val sc_tag    = Reg(Vec(3, Vec(nScSlots, UInt(log2Ceil(egsTotal).W))))
+  val sc_ptr    = RegInit(VecInit(Seq.fill(3)(0.U(log2Ceil(nScSlots).max(1).W))))
 
   val compress = inst.opmf6 === OPMFunct6.compress && usesCompress.B
   val acc_copy = (vd_eew === 3.U && (dLenB == 8).B) || elementwise
@@ -138,6 +165,14 @@ class ExecuteSequencer(supported_insns: Seq[VectorInstruction], maxPipeDepth: In
     rvs2_mask     := Mux(dis_inst.renv2             , FillInterleaved(egsPerVReg, dis_vs2_arch_mask), 0.U)
     rvd_mask      := Mux(dis_inst.renvd && usesRvd.B, FillInterleaved(egsPerVReg, dis_vd_arch_mask), 0.U)
     rvm_mask      := Mux(dis_inst.renvm             , ~(0.U(egsPerVReg.W)), 0.U)
+    if (vParams.scaledMode) rsc_mask := Seq(
+      (dis_inst.scaled_vs1, dis_inst.rs1),
+      (dis_inst.scaled_vs2, dis_inst.rs2),
+      (dis_inst.scaled_vd , dis_inst.rd)
+    ).map { case (en, r) =>
+      val lmul = scaleLmul(dis_inst.vconfig.vtype)
+      Mux(en, FillInterleaved(egsPerVReg, get_arch_mask(scaleRegOf(r, lmul), lmul)), 0.U)
+    }.reduce(_|_)
     head          := true.B
     acc_fold      := false.B
     acc_fold_id   := 0.U
@@ -194,14 +229,45 @@ class ExecuteSequencer(supported_insns: Seq[VectorInstruction], maxPipeDepth: In
 
   io.vat := inst.vat
   io.seq_hazard.valid := valid
-  io.seq_hazard.bits.rintent := hazardMultiply(rvs1_mask | rvs2_mask | rvd_mask | rvm_mask)
+  io.seq_hazard.bits.rintent := hazardMultiply(rvs1_mask | rvs2_mask | rvd_mask | rvm_mask | rsc_mask)
   io.seq_hazard.bits.wintent := hazardMultiply(wvd_mask)
   io.seq_hazard.bits.vat := inst.vat
 
-  val vs1_read_oh = Mux(renv1   , UIntToOH(io.rvs1.bits.eg), 0.U)
-  val vs2_read_oh = Mux(renv2   , UIntToOH(io.rvs2.bits.eg), 0.U)
-  val vd_read_oh  = Mux(renvd   , UIntToOH(io.rvd.bits.eg ), 0.U)
-  val vm_read_oh  = Mux(renvm   , UIntToOH(io.rvm.bits.eg ), 0.U)
+  // Scaled mode: element eidx of a block operand takes scale byte
+  // eidx >> log2(E) of its scale group, the register group after its data
+  // (scaleRegOf). A port's buffer serves an issue if a slot holds the group the
+  // issue needs and no older instruction has yet to write that group. Before
+  // an issue some port cannot serve, one cycle reads the missing groups on the
+  // same three ports (with E = 1, once per 8-bit element group; with E >= 2,
+  // once per LMUL-1 instruction; with a reused scale register, never).
+  val sc_eidx = eidx >> inst.vscale_lg
+  val sc_en   = Seq(inst.scaled_vs1, inst.scaled_vs2, inst.scaled_vd)
+  val sc_eg   = Seq(inst.rs1, inst.rs2, inst.rd).map { r =>
+    getEgId(scaleRegOf(r, scaleLmul(inst.vconfig.vtype)), sc_eidx, 0.U, false.B)
+  }
+  val sc_hit  = Wire(Vec(3, Bool()))
+  val sc_slot = Wire(Vec(3, UInt(log2Ceil(nScSlots).max(1).W)))
+  for (p <- 0 until 3) {
+    val held  = VecInit((0 until nScSlots).map(s => sc_tag_valid(p)(s) && sc_tag(p)(s) === sc_eg(p))).asUInt
+    val empty = VecInit(sc_tag_valid(p).map(!_)).asUInt
+    sc_hit(p) := held.orR && !io.older_writes(sc_eg(p))
+    // the slot an issue reads, or a fill writes: the one holding the group
+    // (also when stale, so a group never sits in two slots), else an empty
+    // one, else the round-robin one
+    sc_slot(p) := Mux(held.orR, PriorityEncoder(held), Mux(empty.orR, PriorityEncoder(empty), sc_ptr(p)))
+  }
+  io.scale_slot := sc_slot
+  val sc_miss = (0 until 3).map(p => sc_en(p) && !sc_hit(p))
+  val sphase = if (vParams.scaledMode) valid && sc_miss.reduce(_||_) else false.B
+  val ren1 = Mux(sphase, sc_miss(0), renv1)
+  val ren2 = Mux(sphase, sc_miss(1), renv2)
+  val rend = Mux(sphase, sc_miss(2), renvd)
+  val renm = renvm && !sphase
+
+  val vs1_read_oh = Mux(ren1    , UIntToOH(io.rvs1.bits.eg), 0.U)
+  val vs2_read_oh = Mux(ren2    , UIntToOH(io.rvs2.bits.eg), 0.U)
+  val vd_read_oh  = Mux(rend    , UIntToOH(io.rvd.bits.eg ), 0.U)
+  val vm_read_oh  = Mux(renm    , UIntToOH(io.rvm.bits.eg ), 0.U)
   val vd_write_oh = Mux(inst.wvd, UIntToOH(io.iss.bits.wvd_eg), 0.U)
 
   val raw_hazard = ((vs1_read_oh | vs2_read_oh | vd_read_oh | vm_read_oh) & io.older_writes) =/= 0.U
@@ -212,18 +278,41 @@ class ExecuteSequencer(supported_insns: Seq[VectorInstruction], maxPipeDepth: In
   val rgatherv_e0_eidx = io.vgu.gather_eidx.bits
   val rgather_eidx = Mux(rgather_ix, uscalar, rgatherv_e0_eidx)
   val rgather_zero = rgather_eidx >= inst.vconfig.vtype.vlMax
-  io.rvs1.bits.eg := getEgId(inst.rs1, eidx     , vs1_eew, inst.reads_vs1_mask)
-  io.rvs2.bits.eg := Mux(rgather || rgatherei16,
-    getEgId(inst.rs2, rgather_eidx, vs2_eew, false.B),
-    getEgId(inst.rs2, eidx        , vs2_eew, inst.reads_vs2_mask)
-  )
-  io.rvd.bits.eg  := getEgId(inst.rd , eidx     , vs3_eew, false.B)
+  io.rvs1.bits.eg := Mux(sphase, sc_eg(0),
+    getEgId(inst.rs1, eidx     , vs1_eew, inst.reads_vs1_mask))
+  io.rvs2.bits.eg := Mux(sphase, sc_eg(1),
+    Mux(rgather || rgatherei16,
+      getEgId(inst.rs2, rgather_eidx, vs2_eew, false.B),
+      getEgId(inst.rs2, eidx        , vs2_eew, inst.reads_vs2_mask)
+    ))
+  io.rvd.bits.eg  := Mux(sphase, sc_eg(2),
+    getEgId(inst.rd , eidx     , vs3_eew, false.B))
   io.rvm.bits.eg  := getEgId(0.U     , eidx     , 0.U    , true.B)
 
-  io.rvs1.valid := valid && renv1
-  io.rvs2.valid := valid && renv2
-  io.rvd.valid  := valid && renvd
-  io.rvm.valid  := valid && renvm
+  io.rvs1.valid := valid && ren1
+  io.rvs2.valid := valid && ren2
+  io.rvd.valid  := valid && rend
+  io.rvm.valid  := valid && renm
+
+  // The missing scales are read when every port needed is granted and no
+  // older instruction still has to write them; the data issues in a later
+  // cycle. A write to a buffered group drops it (after the fill, so a write
+  // and a fill of the same group in one cycle leave it invalid).
+  val sc_fire = sphase && !raw_hazard &&
+    !(ren1 && !io.rvs1.ready) && !(ren2 && !io.rvs2.ready) && !(rend && !io.rvd.ready)
+  for (p <- 0 until 3) {
+    io.scale_fire(p) := sc_fire && sc_miss(p)
+    when (io.scale_fire(p)) {
+      sc_tag_valid(p)(sc_slot(p)) := true.B
+      sc_tag(p)(sc_slot(p)) := sc_eg(p)
+      when (sc_slot(p) === sc_ptr(p)) { sc_ptr(p) := sc_ptr(p) + 1.U }
+    }
+    for (s <- 0 until nScSlots) {
+      when (io.write_snoop.map(w => w.valid && w.bits === sc_tag(p)(s)).reduce(_||_)) {
+        sc_tag_valid(p)(s) := false.B
+      }
+    }
+  }
 
   // Oldest read requests get priority
   val oldest = inst.vat === io.vat_head
@@ -233,12 +322,12 @@ class ExecuteSequencer(supported_insns: Seq[VectorInstruction], maxPipeDepth: In
   io.rvm.bits.oldest  := oldest
 
   val exu_scheduler = Module(new PipeScheduler(1, maxPipeDepth))
-  exu_scheduler.io.reqs(0).request := valid && pipelined
+  exu_scheduler.io.reqs(0).request := valid && pipelined && !sphase
   exu_scheduler.io.reqs(0).fire := io.iss.fire
   exu_scheduler.io.reqs(0).depth := pipe_stages
 
   val wvd_eg = getEgId(inst.rd, Mux(inst.reduction, 0.U, eidx), vd_eew, inst.writes_mask)
-  io.pipe_write_req.request := valid && pipelined && exu_scheduler.io.reqs(0).available
+  io.pipe_write_req.request := valid && pipelined && exu_scheduler.io.reqs(0).available && !sphase
   io.pipe_write_req.bank_sel := (if (vrfBankBits == 0) 1.U else UIntToOH(wvd_eg(vrfBankBits-1,0)))
   io.pipe_write_req.pipe_depth := pipe_stages
   io.pipe_write_req.oldest := oldest
@@ -257,6 +346,7 @@ class ExecuteSequencer(supported_insns: Seq[VectorInstruction], maxPipeDepth: In
   io.vgu.slide_req.bits.tail := (if (usesPerm) slide_tail else 0.U)
 
   val iss_valid = (valid &&
+    !sphase &&
     !data_hazard &&
     !(renv1 && !io.rvs1.ready) &&
     !(renv2 && !io.rvs2.ready) &&
@@ -278,6 +368,11 @@ class ExecuteSequencer(supported_insns: Seq[VectorInstruction], maxPipeDepth: In
   io.iss.bits.rvd_eew   := vs3_eew
   io.iss.bits.vd_eew    := vd_eew
   io.iss.bits.sew       := inst.vconfig.vtype.vsew
+  io.iss.bits.altfmt    := inst.vconfig.vtype.altfmt
+  io.iss.bits.scaled_vs1.foreach(_ := inst.scaled_vs1)
+  io.iss.bits.scaled_vs2.foreach(_ := inst.scaled_vs2)
+  io.iss.bits.scaled_vd.foreach(_ := inst.scaled_vd)
+  io.iss.bits.scale_lg.foreach(_ := inst.vscale_lg)
   io.iss.bits.eidx      := eidx
   io.iss.bits.vl        := inst.vconfig.vl
   io.iss.bits.wvd_eg    := wvd_eg

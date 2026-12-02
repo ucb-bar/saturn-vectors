@@ -18,6 +18,9 @@ class WithShuttleVectorUnit(
   location: HierarchicalLocation = InSubsystem,
   mLen: Option[Int] = None
 ) extends Config((site, here, up) => {
+  // vtype bits above altfmt: two for FP4 in the OPU (element-format code 6),
+  // three with scaled mode (bit 11)
+  case VTypeFmtBits => if (params.vtypeFmtBits > 0) params.vtypeFmtBits else up(VTypeFmtBits, site)
   case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
     case tp: ShuttleTileAttachParams => {
       val buildVector = cores.map(_.contains(tp.tileParams.tileId)).getOrElse(true)
@@ -36,11 +39,11 @@ class WithShuttleVectorUnit(
             vfh = true,
             vLen = vLen,
             decoder = ((p: Parameters) => {
-              val decoder = Module(new EarlyVectorDecode(vParams.supported_ex_insns)(p))
+              val decoder = Module(new EarlyVectorDecode(vParams.supported_ex_insns)(p.alterPartial { case VectorParamsKey => vParams }))
               decoder
             }),
             issueVConfig = false,
-            vExts = Seq("zvbb")
+            vExts = Seq("zvbb") ++ params.vExts
           )),
         )
       )) else tp
