@@ -1,7 +1,7 @@
 package chipyard
 
 import org.chipsalliance.cde.config.{Config}
-import saturn.common.{VectorParams}
+import saturn.common.{VectorParams, VectorIssueStructure}
 
 // ------------------------------------------------------------------------
 // RISC-V VME subset (Xsfmm v0.6.6 encodings) performance targets:
@@ -17,6 +17,18 @@ object VMEVectorParams {
   // ... with the store link on the tile's own second master port, all the way to
   // the system bus (for an L2 with several banks; see the StPort4BankRIQ configs)
   def opuStorePort = opu.copy(tlStoreTilePort = true)
+  // ... with a second FP sequencer (FMA only: vfmul/vfadd/vfmacc) beside the one
+  // that also runs conversions, compares and integer vmacc -- for GEMM epilogues
+  // that the single FP sequencer of the Split structure serializes
+  def opuMxFMA2 = opuMx.copy(issStructure = VectorIssueStructure.MultiFMA)
+  // ... with integer vmul/vmacc moved from the FP sequencer to the integer one
+  def opuMxIMAC = opuMx.copy(issStructure = VectorIssueStructure.SplitIntMAC)
+  // ... both: a second FP sequencer and integer vmul/vmacc on the integer path
+  def opuMxFMA2IMAC = opuMx.copy(issStructure = VectorIssueStructure.MultiFMAIntMAC)
+  // ... a second integer ALU sequencer (integer multiply off the FP path, on the first)
+  def opuMxMALU = opuMx.copy(issStructure = VectorIssueStructure.MultiALU)
+  // ... both second sequencers: integer ALU and FP FMA
+  def opuMxMALUFMA2 = opuMx.copy(issStructure = VectorIssueStructure.MultiALUFMA)
 }
 
 // One Shuttle core with a VLEN/DLEN vector unit; system bus and tile port DLEN wide
@@ -57,6 +69,14 @@ class VMEV128D64MxTacitShuttleConfig extends Config(
   new chipyard.config.WithTraceArbiterMonitor ++
   new chipyard.WithTacitEncoder ++
   new VMEV128D64MxShuttleConfig)
+class VMEV128D64MxFMA2ShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMxFMA2))
+class VMEV128D64MxIMACShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMxIMAC))
+class VMEV128D64MxFMA2IMACShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMxFMA2IMAC))
+class VMEV128D64MxMALUShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMxMALU))
+class VMEV128D64MxMALUFMA2ShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMxMALUFMA2))
+// DLEN = VLEN: twice the vector datapath, and a 16x16-cell OPU array (one opacc
+// per k-step of a 16x16 tile, 256 MACs)
+class VMEV128D128MxShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(128, 128, VMEVectorParams.opuMx))
 class VMEV256D128MxShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(256, 128, VMEVectorParams.opuMx))
 class VMEV256D64MxShuttleConfig  extends Config(new WithVMETCM ++ new WithVMEShuttle(256, 64, VMEVectorParams.opuMx))
 class VMEV512D256MxShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(512, 256, VMEVectorParams.opuMx))

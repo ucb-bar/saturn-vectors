@@ -259,6 +259,84 @@ object VectorIssueStructure {
     }
   }
 
+  // Split, with the integer multiply(-accumulate) unit on the integer path
+  // instead of the FP path, so integer vmul/vmacc don't take FP issue slots
+  // (e.g. in a dequantizing GEMM epilogue, where FP ops dominate). The integer
+  // path stays first: the OPU sequencers issue from it.
+  case object SplitIntMAC extends VectorIssueStructure {
+    def generate(params: VectorParams) = {
+      val int_path = VXIssuePathParams(
+        name = "int",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("int", integerFUs(params.useIterativeIMul) ++
+            (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul)))
+        )
+      )
+      val fp_path = VXIssuePathParams(
+        name = "fp",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("fp",
+            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.useMxConversion))
+        )
+      )
+      Seq(int_path, fp_path)
+    }
+  }
+
+  // MultiFMA, with the integer multiply(-accumulate) unit on the integer path
+  // (see SplitIntMAC)
+  case object MultiFMAIntMAC extends VectorIssueStructure {
+    def generate(params: VectorParams) = {
+      require(!params.useScalarFPFMA)
+      val int_path = VXIssuePathParams(
+        name = "int",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("int", integerFUs(params.useIterativeIMul) ++
+            (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul)))
+        )
+      )
+      val fp_path = VXIssuePathParams(
+        name = "fp",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("fp0",
+            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.useMxConversion)),
+          VXSequencerParams("fp1", fpFMA(params.fmaPipeDepth, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA))
+        )
+      )
+      Seq(int_path, fp_path)
+    }
+  }
+
+  // MultiALU (a second integer ALU sequencer, integer multiply on the first)
+  // with MultiFMA's second FP sequencer (FMA only)
+  case object MultiALUFMA extends VectorIssueStructure {
+    def generate(params: VectorParams) = {
+      require(!params.useIterativeIMul && params.useSegmentedIMul && !params.useScalarFPFMA)
+      val int_path = VXIssuePathParams(
+        name = "int",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("int0", integerFUs(false) ++ integerMAC(params.imaPipeDepth, true)),
+          VXSequencerParams("int1", integerALUs)
+        )
+      )
+      val fp_path = VXIssuePathParams(
+        name = "fp",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("fp0",
+            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.useMxConversion)),
+          VXSequencerParams("fp1", fpFMA(params.fmaPipeDepth, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA))
+        )
+      )
+      Seq(int_path, fp_path)
+    }
+  }
+
   case object MultiFMA extends VectorIssueStructure {
     def generate(params: VectorParams) = {
       require(!params.useScalarFPFMA)
