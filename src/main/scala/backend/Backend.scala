@@ -69,7 +69,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   val vls = Module(new LoadSequencer)
   val vss = Module(new StoreSequencer)
   val vxs = xissParams.map(q => q.seqs.map(s =>
-    Module(new ExecuteSequencer(s.insns, maxPipeDepth, s.fus.size)).suggestName(s"vxs${s.name}")
+    Module(new ExecuteSequencer(s.insns, maxPipeDepth, s.fus.size, s.name)).suggestName(s"vxs${s.name}")
   ))
 
   // opacc/zero/move-in and tile readout issue from separate sequencers
@@ -670,6 +670,22 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
         int_issq.io.deq.valid, int_issq.io.deq.bits.seq, int_issq.io.deq.bits.vat, int_issq.io.deq.ready, riq_n,
         vos.io.busy, vors.io.busy, int_vxs.io.busy, int_vxs.io.iss.fire,
         vls.io.busy, vls.io.iss.fire, vss.io.busy, vss.io.iss.fire)
+    }
+  }
+
+  // +vx_trace=1: every cycle an execute issue queue holds instructions, how
+  // many, its head's vat, the sequencers that accept the head (seq bits in the
+  // path's sequencer order) and whether one took it
+  {
+    val vx_trace = PlusArg("vx_trace", docstring = "Print per-cycle execute sequencer state") =/= 0.U
+    val vx_trace_cycle = RegInit(0.U(64.W))
+    vx_trace_cycle := vx_trace_cycle + 1.U
+    for ((q, qp) <- vxissqs.zip(xissParams)) {
+      val n = PopCount(q.io.peek.map(_.valid))
+      when (vx_trace && n =/= 0.U) {
+        printf(s"VXQ: ${qp.name} " + "c=%d n=%d vat=%d seq=%b deq=%d\n",
+          vx_trace_cycle, n, q.io.deq.bits.vat, q.io.deq.bits.seq, q.io.deq.fire)
+      }
     }
   }
 

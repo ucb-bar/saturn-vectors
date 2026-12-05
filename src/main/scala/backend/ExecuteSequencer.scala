@@ -22,7 +22,7 @@ class ExecuteSequencerIO(maxDepth: Int, nFUs: Int)(implicit p: Parameters) exten
   val acc_ready = Output(Bool())
 }
 
-class ExecuteSequencer(supported_insns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs: Int)(implicit p: Parameters) extends Sequencer[ExecuteMicroOp]()(p) {
+class ExecuteSequencer(supported_insns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs: Int, traceName: String = "")(implicit p: Parameters) extends Sequencer[ExecuteMicroOp]()(p) {
   def usesPerm = supported_insns.count(_.props.contains(UsesGatherUnit.Y)) > 0
   def usesAcc = supported_insns.count(_.props.contains(Reduction.Y)) > 0
   def usesRvd = supported_insns.count(_.props.contains(ReadsVD.Y)) > 0
@@ -281,6 +281,21 @@ class ExecuteSequencer(supported_insns: Seq[VectorInstruction], maxPipeDepth: In
   io.vgu.gather_eidx.ready := iss_valid && read_eidx_buffer && io.iss.ready && usesPerm.B
   io.iss.valid := iss_valid
   io.acc_ready := iss_valid && renacc && usesAcc.B
+
+  // +vx_trace=1: every cycle this sequencer holds an instruction, which one
+  // (vat, funct6/funct3, registers, element index), whether it issued, and
+  // what held it back: a data hazard, a register-file read port, or a write
+  // slot / pipeline scheduler conflict
+  val vx_trace = PlusArg("vx_trace", docstring = "Print per-cycle execute sequencer state") =/= 0.U
+  val vx_trace_cycle = RegInit(0.U(64.W))
+  vx_trace_cycle := vx_trace_cycle + 1.U
+  when (vx_trace && valid) {
+    printf(s"VX: ${traceName} " + "c=%d vat=%d f6=%d f3=%d rd=%d rs1=%d rs2=%d eidx=%d fire=%d raw=%d waw=%d war=%d port=%d pipe=%d\n",
+      vx_trace_cycle, inst.vat, inst.funct6, inst.funct3, inst.rd, inst.rs1, inst.rs2, eidx, io.iss.fire,
+      raw_hazard, waw_hazard, war_hazard,
+      (renv1 && !io.rvs1.ready) || (renv2 && !io.rvs2.ready) || (renvd && !io.rvd.ready) || (renvm && !io.rvm.ready),
+      pipelined && (!io.pipe_write_req.available || !exu_scheduler.io.reqs(0).available))
+  }
 
   io.iss.bits.rvs1_eew  := vs1_eew
   io.iss.bits.rvs2_eew  := vs2_eew

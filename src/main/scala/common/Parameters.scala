@@ -337,6 +337,35 @@ object VectorIssueStructure {
     }
   }
 
+  // MultiALUFMA with a second FP sequencer that also converts and compares (no
+  // div/sqrt), so both FP sequencers can take vfcvt/vfncvt: a requantizing
+  // GEMM epilogue's convert-multiply-convert splits across them instead of
+  // queueing its conversions on fp0
+  case object MultiALUFP2 extends VectorIssueStructure {
+    def generate(params: VectorParams) = {
+      require(!params.useIterativeIMul && params.useSegmentedIMul && !params.useScalarFPFMA)
+      val int_path = VXIssuePathParams(
+        name = "int",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("int0", integerFUs(false) ++ integerMAC(params.imaPipeDepth, true)),
+          VXSequencerParams("int1", integerALUs)
+        )
+      )
+      val fp_path = VXIssuePathParams(
+        name = "fp",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("fp0",
+            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.useMxConversion)),
+          VXSequencerParams("fp1", fpFMA(params.fmaPipeDepth, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA) ++
+            Seq(FPCmpFactory, FPConvFactory(params.useMxConversion)))
+        )
+      )
+      Seq(int_path, fp_path)
+    }
+  }
+
   case object MultiFMA extends VectorIssueStructure {
     def generate(params: VectorParams) = {
       require(!params.useScalarFPFMA)

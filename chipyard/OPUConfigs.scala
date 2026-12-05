@@ -12,27 +12,53 @@ import saturn.common.{VectorParams, VectorIssueStructure}
 // own (so sf.vtmv.v.t and sf.mm don't wait behind each other in program order),
 // and loads and stores leave the vector unit on separate TileLink links
 object VMEVectorParams {
-  def opu = VectorParams.opuParams.copy(tlSplitPorts = true, opuReadoutIssqEntries = 8)
-  def opuMx = VectorParams.opuMxParams.copy(tlSplitPorts = true, opuReadoutIssqEntries = 8)
+  def opuBase = VectorParams.opuParams.copy(tlSplitPorts = true, opuReadoutIssqEntries = 8)
+  def opuMxBase = VectorParams.opuMxParams.copy(tlSplitPorts = true, opuReadoutIssqEntries = 8)
+  // The defaults: the best measured on the XNNPACK int8 VME GEMMs and
+  // vme-fused-gemm-transpose-dbuf (VMEV128D64Mx, K = 16..256), with
+  // WithVMEVecLane1 and WithVMEVConfigPairs in the default configs below:
+  //  - deeper dispatch, integer/FP and store issue queues: dispatch is in order,
+  //    so a full issue queue -- e.g. the FP one, behind a GEMM epilogue's
+  //    conversions and scales -- stops everything behind it, the next tile's
+  //    loads and sf.mm included. vatSz stays 5 (32 instructions in flight);
+  //  - a second FP sequencer (FMA only) beside the one that also converts and
+  //    compares, and integer vmul/vmacc on the integer path (MultiFMAIntMAC):
+  //    the requantizing epilogues' FP work no longer serializes on one FP
+  //    sequencer. (A second integer ALU, with or without conversions on the
+  //    second FP sequencer, measured no better for qs8 and within 1% for qd8.)
+  private def best(p: VectorParams) = p.copy(issStructure = VectorIssueStructure.MultiFMAIntMAC,
+    vsiqEntries = 16, vdqEntries = 8, vxissqEntries = 8, vsissqEntries = 8)
+  def opu = best(opuBase)
+  def opuMx = best(opuMxBase)
+
+  // Variants measured against the defaults (relative to the base parameters)
   // ... with the store link on the tile's own second master port, all the way to
   // the system bus (for an L2 with several banks; see the StPort4BankRIQ configs)
-  def opuStorePort = opu.copy(tlStoreTilePort = true)
+  def opuStorePort = opuBase.copy(tlStoreTilePort = true)
   // deeper store/dispatch queues: a readout slot's stores wait in the VMU store
   // queue for their sf.vtmv.v.t rows, and dispatch is in order, so a full store
   // queue holds back the next sf.mm
-  def opuDeepQ = opu.copy(vsiqEntries = 16, vdqEntries = 8, vatSz = 4)
+  def opuDeepQ = opuBase.copy(vsiqEntries = 16, vdqEntries = 8, vatSz = 4)
   // ... with a second FP sequencer (FMA only: vfmul/vfadd/vfmacc) beside the one
   // that also runs conversions, compares and integer vmacc -- for GEMM epilogues
   // that the single FP sequencer of the Split structure serializes
-  def opuMxFMA2 = opuMx.copy(issStructure = VectorIssueStructure.MultiFMA)
+  def opuMxFMA2 = opuMxBase.copy(issStructure = VectorIssueStructure.MultiFMA)
   // ... with integer vmul/vmacc moved from the FP sequencer to the integer one
-  def opuMxIMAC = opuMx.copy(issStructure = VectorIssueStructure.SplitIntMAC)
+  def opuMxIMAC = opuMxBase.copy(issStructure = VectorIssueStructure.SplitIntMAC)
   // ... both: a second FP sequencer and integer vmul/vmacc on the integer path
-  def opuMxFMA2IMAC = opuMx.copy(issStructure = VectorIssueStructure.MultiFMAIntMAC)
+  def opuMxFMA2IMAC = opuMxBase.copy(issStructure = VectorIssueStructure.MultiFMAIntMAC)
   // ... a second integer ALU sequencer (integer multiply off the FP path, on the first)
-  def opuMxMALU = opuMx.copy(issStructure = VectorIssueStructure.MultiALU)
+  def opuMxMALU = opuMxBase.copy(issStructure = VectorIssueStructure.MultiALU)
   // ... both second sequencers: integer ALU and FP FMA
-  def opuMxMALUFMA2 = opuMx.copy(issStructure = VectorIssueStructure.MultiALUFMA)
+  def opuMxMALUFMA2 = opuMxBase.copy(issStructure = VectorIssueStructure.MultiALUFMA)
+  // the defaults' queues with the base issue structure (Split)
+  def opuMxDeepQ = opuMxBase.copy(vsiqEntries = 16, vdqEntries = 8, vxissqEntries = 8, vsissqEntries = 8)
+  def opuMxFMA2IMACDeepQ = opuMxDeepQ.copy(issStructure = VectorIssueStructure.MultiFMAIntMAC)
+  // ... a second integer ALU sequencer and a second FP sequencer that also
+  // converts (MultiALUFP2), and the same with that FP sequencer FMA-only
+  // (MultiALUFMA), to tell the two apart
+  def opuMxMALUFP2DeepQ = opuMxDeepQ.copy(issStructure = VectorIssueStructure.MultiALUFP2)
+  def opuMxMALUFMA2DeepQ = opuMxDeepQ.copy(issStructure = VectorIssueStructure.MultiALUFMA)
 }
 
 // One Shuttle core with a VLEN/DLEN vector unit; system bus and tile port DLEN wide
@@ -44,18 +70,21 @@ class WithVMEShuttle(vLen: Int, dLen: Int, params: VectorParams) extends Config(
   new chipyard.config.AbstractConfig)
 
 // The default VME configs: a 256 KB TCM at 0x70000000 for the operands (e.g.
-// vme-fused-gemm-transpose-dbuf built with -DVME_TCM_BASE=0x70000000), so their
+// vme-fused-gemm-transpose-dbuf built with -DVME_TCM_BASE=0x70000000, or
+// XNNPACK's packed activations with -DXNN_VME_PACK_BASE=0x70000000), so their
 // loads stay inside the tile while C's stores go out to the L2
 class WithVMETCM extends shuttle.common.WithTCM(size = 256L << 10)
+// ... with Shuttle's lane-1 vector issue and paired vconfig instructions (below)
+class WithVMETile extends Config(new WithVMEVConfigPairs ++ new WithVMEVecLane1 ++ new WithVMETCM)
 
-class VMEV128D64ShuttleConfig  extends Config(new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opu))
-class VMEV256D128ShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(256, 128, VMEVectorParams.opu))
-class VMEV256D64ShuttleConfig  extends Config(new WithVMETCM ++ new WithVMEShuttle(256, 64, VMEVectorParams.opu))
-class VMEV512D256ShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(512, 256, VMEVectorParams.opu))
-class VMEV512D128ShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(512, 128, VMEVectorParams.opu))
-class VMEV1024D256ShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(1024, 256, VMEVectorParams.opu))
+class VMEV128D64ShuttleConfig  extends Config(new WithVMETile ++ new WithVMEShuttle(128, 64, VMEVectorParams.opu))
+class VMEV256D128ShuttleConfig extends Config(new WithVMETile ++ new WithVMEShuttle(256, 128, VMEVectorParams.opu))
+class VMEV256D64ShuttleConfig  extends Config(new WithVMETile ++ new WithVMEShuttle(256, 64, VMEVectorParams.opu))
+class VMEV512D256ShuttleConfig extends Config(new WithVMETile ++ new WithVMEShuttle(512, 256, VMEVectorParams.opu))
+class VMEV512D128ShuttleConfig extends Config(new WithVMETile ++ new WithVMEShuttle(512, 128, VMEVectorParams.opu))
+class VMEV1024D256ShuttleConfig extends Config(new WithVMETile ++ new WithVMEShuttle(1024, 256, VMEVectorParams.opu))
 
-class VMEV128D64MxShuttleConfig  extends Config(new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMx))
+class VMEV128D64MxShuttleConfig  extends Config(new WithVMETile ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMx))
 // ... checked instruction by instruction against spike (testchipip cospike; run
 // with a spike that has Zvt, e.g. built against it via RISCV=<spike-zvt install>)
 class VMEV128D64MxCosimShuttleConfig extends Config(
@@ -80,21 +109,21 @@ class VMEV128D64MxMALUShuttleConfig extends Config(new WithVMETCM ++ new WithVME
 class VMEV128D64MxMALUFMA2ShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMxMALUFMA2))
 // DLEN = VLEN: twice the vector datapath, and a 16x16-cell OPU array (one opacc
 // per k-step of a 16x16 tile, 256 MACs)
-class VMEV128D128MxShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(128, 128, VMEVectorParams.opuMx))
-class VMEV256D128MxShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(256, 128, VMEVectorParams.opuMx))
-class VMEV256D64MxShuttleConfig  extends Config(new WithVMETCM ++ new WithVMEShuttle(256, 64, VMEVectorParams.opuMx))
-class VMEV512D256MxShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(512, 256, VMEVectorParams.opuMx))
-class VMEV512D128MxShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(512, 128, VMEVectorParams.opuMx))
-class VMEV1024D256MxShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(1024, 256, VMEVectorParams.opuMx))
+class VMEV128D128MxShuttleConfig extends Config(new WithVMETile ++ new WithVMEShuttle(128, 128, VMEVectorParams.opuMx))
+class VMEV256D128MxShuttleConfig extends Config(new WithVMETile ++ new WithVMEShuttle(256, 128, VMEVectorParams.opuMx))
+class VMEV256D64MxShuttleConfig  extends Config(new WithVMETile ++ new WithVMEShuttle(256, 64, VMEVectorParams.opuMx))
+class VMEV512D256MxShuttleConfig extends Config(new WithVMETile ++ new WithVMEShuttle(512, 256, VMEVectorParams.opuMx))
+class VMEV512D128MxShuttleConfig extends Config(new WithVMETile ++ new WithVMEShuttle(512, 128, VMEVectorParams.opuMx))
+class VMEV1024D256MxShuttleConfig extends Config(new WithVMETile ++ new WithVMEShuttle(1024, 256, VMEVectorParams.opuMx))
 
 // The default configs with Shuttle issuing a vector instruction from lane 1 when
 // lane 0 holds a plain integer op (not only from lane 0), for kernels whose
 // k-step is short enough that the core's vector issue rate sets the pace
 class WithVMEVecLane1 extends shuttle.common.WithShuttleVectorIssueLane1
 
-class VMEV128D64Lane1ShuttleConfig  extends Config(new WithVMEVecLane1 ++ new VMEV128D64ShuttleConfig)
-class VMEV256D128Lane1ShuttleConfig extends Config(new WithVMEVecLane1 ++ new VMEV256D128ShuttleConfig)
-class VMEV256D64Lane1ShuttleConfig  extends Config(new WithVMEVecLane1 ++ new VMEV256D64ShuttleConfig)
+class VMEV128D64Lane1ShuttleConfig  extends Config(new WithVMEVecLane1 ++ new VMEV128D64SplitShuttleConfig)
+class VMEV256D128Lane1ShuttleConfig extends Config(new WithVMEVecLane1 ++ new VMEV256D128SplitShuttleConfig)
+class VMEV256D64Lane1ShuttleConfig  extends Config(new WithVMEVecLane1 ++ new VMEV256D64SplitShuttleConfig)
 
 // ... and two vconfig-setting instructions (e.g. a readout slot's sf.msetmtypei +
 // sf.msettn) issuing in the same cycle
@@ -103,6 +132,27 @@ class WithVMEVConfigPairs extends shuttle.common.WithShuttleVConfigPairs
 class VMEV128D64Lane1PairShuttleConfig  extends Config(new WithVMEVConfigPairs ++ new VMEV128D64Lane1ShuttleConfig)
 class VMEV256D128Lane1PairShuttleConfig extends Config(new WithVMEVConfigPairs ++ new VMEV256D128Lane1ShuttleConfig)
 class VMEV256D64Lane1PairShuttleConfig  extends Config(new WithVMEVConfigPairs ++ new VMEV256D64Lane1ShuttleConfig)
+
+// The configs the defaults were measured against: the base parameters (Split
+// issue structure, default queues) without lane-1 issue or vconfig pairs
+class VMEV128D64SplitShuttleConfig   extends Config(new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuBase))
+class VMEV256D128SplitShuttleConfig  extends Config(new WithVMETCM ++ new WithVMEShuttle(256, 128, VMEVectorParams.opuBase))
+class VMEV256D64SplitShuttleConfig   extends Config(new WithVMETCM ++ new WithVMEShuttle(256, 64, VMEVectorParams.opuBase))
+class VMEV128D64MxSplitShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMxBase))
+class VMEV128D128MxSplitShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(128, 128, VMEVectorParams.opuMxBase))
+class VMEV256D128MxSplitShuttleConfig extends Config(new WithVMETCM ++ new WithVMEShuttle(256, 128, VMEVectorParams.opuMxBase))
+class VMEV256D64MxSplitShuttleConfig  extends Config(new WithVMETCM ++ new WithVMEShuttle(256, 64, VMEVectorParams.opuMxBase))
+// The Mx configs with lane-1 vector issue, paired vconfig instructions and the
+// deeper queues of opuMxDeepQ (integer/FP issue queues included)
+// (VMEV128D64MxFMA2IMACLane1PairDeepQShuttleConfig is the default, VMEV128D64MxShuttleConfig.)
+class VMEV128D64MxLane1PairDeepQShuttleConfig extends Config(
+  new WithVMEVConfigPairs ++ new WithVMEVecLane1 ++ new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMxDeepQ))
+class VMEV128D64MxFMA2IMACLane1PairDeepQShuttleConfig extends Config(
+  new WithVMEVConfigPairs ++ new WithVMEVecLane1 ++ new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMxFMA2IMACDeepQ))
+class VMEV128D64MxMALUFP2Lane1PairDeepQShuttleConfig extends Config(
+  new WithVMEVConfigPairs ++ new WithVMEVecLane1 ++ new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMxMALUFP2DeepQ))
+class VMEV128D64MxMALUFMA2Lane1PairDeepQShuttleConfig extends Config(
+  new WithVMEVConfigPairs ++ new WithVMEVecLane1 ++ new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMxMALUFMA2DeepQ))
 
 class VMEV128D64Lane1PairDeepQShuttleConfig extends Config(
   new WithVMEVConfigPairs ++ new WithVMEVecLane1 ++ new WithVMETCM ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuDeepQ))
