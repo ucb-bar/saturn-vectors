@@ -32,10 +32,21 @@ class SaturnShuttleFrontend(sgSize: Option[BigInt], edge: TLEdge)(implicit p: Pa
   val pfc = Module(new PipelinedFaultCheck(edge, sgSize))
   val ifc = Module(new IterativeFaultCheck)
 
-  val replayed = RegInit(false.B)
+  // Instructions retired at s2 wait here for the dispatcher, so a full
+  // dispatcher (vdq, VMU queues, vats) stalls the core at EX instead of making
+  // every instruction already in s1/s2 replay (flush + refetch). EX only takes
+  // a vector instruction when the skid has room for it and everything ahead of
+  // it in s1/s2.
+  val skidEntries = 4
+  val skid = Module(new Queue(new VectorIssueInst, skidEntries))
+  val s1_inflight = RegNext(io.core.ex.valid && io.core.ex.ready && io.core.ex.fire, false.B)
+  val skid_credit = skid.io.count +& s1_inflight +& pfc.io.s2.inst.valid < skidEntries.U
+  // vector memory ops in the skid haven't reached the VMU's scalar-order check yet
+  val skid_vmu_count = RegInit(0.U(log2Ceil(skidEntries + 1).W))
+  skid_vmu_count := skid_vmu_count + (skid.io.enq.fire && skid.io.enq.bits.vmu) - (skid.io.deq.fire && skid.io.deq.bits.vmu)
 
   pfc.io.sg_base            := io.sg_base
-  pfc.io.s0.in.valid        := io.core.ex.valid && !ifc.io.busy && !(replayed && !io.issue.ready)
+  pfc.io.s0.in.valid        := io.core.ex.valid && !ifc.io.busy && skid_credit
   pfc.io.s0.in.bits.inst    := io.core.ex.uop.inst
   pfc.io.s0.in.bits.pc      := io.core.ex.uop.pc
   pfc.io.s0.in.bits.status  := io.core.status
@@ -44,7 +55,7 @@ class SaturnShuttleFrontend(sgSize: Option[BigInt], edge: TLEdge)(implicit p: Pa
   pfc.io.s0.in.bits.rs1     := io.core.ex.uop.rs1_data
   pfc.io.s0.in.bits.rs2     := io.core.ex.uop.rs2_data
   pfc.io.s0.in.bits.phys    := !(io.core.status.dprv <= PRV.S.U && io.core.satp.mode(io.core.satp.mode.getWidth-1))
-  io.core.ex.ready          := !ifc.io.busy && !(replayed && !io.issue.ready)
+  io.core.ex.ready          := !ifc.io.busy && skid_credit
 
   pfc.io.s1.rs1.valid := pfc.io.s1.inst.isOpf && !pfc.io.s1.inst.vmu
   pfc.io.s1.rs1.bits := io.core.mem.frs1
@@ -87,23 +98,45 @@ class SaturnShuttleFrontend(sgSize: Option[BigInt], edge: TLEdge)(implicit p: Pa
   pfc.io.s2.frm := io.core.wb.frm
   ifc.io.in := pfc.io.s2.internal_replay
 
-  when (!io.issue.ready && pfc.io.s2.inst.valid) { replayed := true.B }
-  when (io.issue.ready) { replayed := false.B }
+  skid.io.enq.valid := pfc.io.s2.issue.valid
+  skid.io.enq.bits  := pfc.io.s2.issue.bits
+  pfc.io.s2.issue.ready := !ifc.io.busy && skid.io.enq.ready
 
-  io.issue.valid := Mux(ifc.io.busy, ifc.io.issue.valid, pfc.io.s2.issue.valid)
-  io.issue.bits  := Mux(ifc.io.busy, ifc.io.issue.bits , pfc.io.s2.issue.bits)
-  ifc.io.issue.ready    := io.issue.ready
-  pfc.io.s2.issue.ready := !ifc.io.busy && io.issue.ready
+  // the skid holds instructions older than the IFC's, so it drains first
+  io.issue.valid := skid.io.deq.valid || (ifc.io.busy && ifc.io.issue.valid)
+  io.issue.bits  := Mux(skid.io.deq.valid, skid.io.deq.bits, ifc.io.issue.bits)
+  skid.io.deq.ready  := io.issue.ready
+  ifc.io.issue.ready := io.issue.ready && !skid.io.deq.valid
 
-  io.core.trap_check_busy := pfc.io.busy || ifc.io.busy
+  io.core.trap_check_busy := pfc.io.busy || ifc.io.busy || skid.io.count =/= 0.U
 
   ifc.io.status := io.core.status
+  // The IFC's index/mask reads are hazard-checked against the backend only, so
+  // they wait for any older instruction in the skid to reach it
+  val skid_empty = skid.io.count === 0.U
   ifc.io.index_access <> io.index_access
+  io.index_access.valid := ifc.io.index_access.valid && skid_empty
+  ifc.io.index_access.ready := io.index_access.ready && skid_empty
   ifc.io.mask_access <> io.mask_access
+  io.mask_access.valid := ifc.io.mask_access.valid && skid_empty
+  ifc.io.mask_access.ready := io.mask_access.ready && skid_empty
   io.scalar_check.addr := io.core.wb.scalar_check.bits.addr
   io.scalar_check.size := io.core.wb.scalar_check.bits.size
   io.scalar_check.store := io.core.wb.scalar_check.bits.store
-  io.core.wb.scalar_check.ready := !io.scalar_check.conflict && !(pfc.io.s2.inst.valid && pfc.io.s2.inst.bits.vmu)
+  io.core.wb.scalar_check.ready := !io.scalar_check.conflict && !(pfc.io.s2.inst.valid && pfc.io.s2.inst.bits.vmu) &&
+    skid_vmu_count === 0.U
+
+  // +opu_trace=1: the skid's state, every cycle it's in use. ex_v/ex_r = a vector
+  // op at EX and whether it's taken (ex_r=0 stalls the core); blk = block_all
+  // (s2 couldn't retire, so the core replays)
+  val trace = PlusArg("opu_trace", docstring = "Print per-cycle OPU sequencer and dispatch stall reasons") =/= 0.U
+  val trace_cycle = RegInit(0.U(64.W))
+  trace_cycle := trace_cycle + 1.U
+  when (trace && (io.core.ex.valid || skid.io.count =/= 0.U || pfc.io.s2.inst.valid)) {
+    printf("FE: c=%d ex_v=%d ex_r=%d skid=%d s1=%d s2=%d retire=%d blk=%d iss_v=%d iss_r=%d\n",
+      trace_cycle, io.core.ex.valid, io.core.ex.ready, skid.io.count, s1_inflight, pfc.io.s2.inst.valid,
+      pfc.io.s2.retire, io.core.wb.block_all, io.issue.valid, io.issue.ready)
+  }
 
   io.core.backend_busy   := false.B // set externally
   io.core.set_vxsat      := false.B // set externally

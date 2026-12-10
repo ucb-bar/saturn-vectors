@@ -23,7 +23,11 @@ class SaturnShuttleUnit(implicit p: Parameters) extends ShuttleVectorUnit()(p) w
   }
 
   val tl_if = LazyModule(new TLSplitInterface)
-  atlNode := TLBuffer(vParams.tlBuffer) := TLWidthWidget(mLenB) := tl_if.node
+  // Into the tile crossbar (atlNode), except with tlStoreTilePort, where the store
+  // edge (tlNodes' second) takes tlNode, the tile's separate outward master port
+  val tl_edges = tl_if.tlNodes
+  val tl_dsts = if (vParams.tlStoreTilePort) Seq(atlNode, tlNode) else tl_edges.map(_ => atlNode)
+  tl_edges.zip(tl_dsts).foreach { case (n, dst) => dst := TLBuffer(vParams.tlBuffer) := TLWidthWidget(mLenB) := n }
 
   val sg_if = sgNode.map { n =>
     val sg_if = LazyModule(new SGTLInterface)

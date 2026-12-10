@@ -47,6 +47,7 @@ bmarks = \
 	vec-igemm \
 	vec-jacobi2d \
 	vec-log \
+	vec-mem-order \
 	vec-mixed_width_mask \
 	vec-pathfinder \
 	vec-roi-align \
@@ -70,6 +71,7 @@ bmarks = \
 	vme-i8-gemm \
 	vme-fp8-gemm \
 	vme-fused-lm2-gemm-transpose \
+	vme-fused-gemm-transpose-dbuf \
 	vme-m4-transpose \
 	mmt4d \
 

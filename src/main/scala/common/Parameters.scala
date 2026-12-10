@@ -61,19 +61,21 @@ object VectorParams {
     useMxConversion = true,
   )
 
+  // OPU kernels stream a tile's operand rows as many short (LMUL=1) loads: a
+  // tk=4 k-step loads 12 rows, so the load queues hold a whole k-step ahead
   def opuParams = genParams.copy(
-    vliqEntries = 8, // beef this up since OPU tends to be used with LMUL=1
-    vlissqEntries = 6,
+    vliqEntries = 16,
+    vlissqEntries = 12,
     useOpu = true,
-    // useOpuColReadout = true
+    useOpuColReadout = true
   )
 
   def opuMxParams = mxParams.copy(
-    vliqEntries = 8,
-    vlissqEntries = 6,
+    vliqEntries = 16,
+    vlissqEntries = 12,
     useMxOPU = true,
     useOpu = true,
-    // useOpuColReadout = true
+    useOpuColReadout = true
   )
 
   // multiFMAParams:
@@ -257,6 +259,113 @@ object VectorIssueStructure {
     }
   }
 
+  // Split, with the integer multiply(-accumulate) unit on the integer path
+  // instead of the FP path, so integer vmul/vmacc don't take FP issue slots
+  // (e.g. in a dequantizing GEMM epilogue, where FP ops dominate). The integer
+  // path stays first: the OPU sequencers issue from it.
+  case object SplitIntMAC extends VectorIssueStructure {
+    def generate(params: VectorParams) = {
+      val int_path = VXIssuePathParams(
+        name = "int",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("int", integerFUs(params.useIterativeIMul) ++
+            (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul)))
+        )
+      )
+      val fp_path = VXIssuePathParams(
+        name = "fp",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("fp",
+            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.useMxConversion))
+        )
+      )
+      Seq(int_path, fp_path)
+    }
+  }
+
+  // MultiFMA, with the integer multiply(-accumulate) unit on the integer path
+  // (see SplitIntMAC)
+  case object MultiFMAIntMAC extends VectorIssueStructure {
+    def generate(params: VectorParams) = {
+      require(!params.useScalarFPFMA)
+      val int_path = VXIssuePathParams(
+        name = "int",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("int", integerFUs(params.useIterativeIMul) ++
+            (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul)))
+        )
+      )
+      val fp_path = VXIssuePathParams(
+        name = "fp",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("fp0",
+            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.useMxConversion)),
+          VXSequencerParams("fp1", fpFMA(params.fmaPipeDepth, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA))
+        )
+      )
+      Seq(int_path, fp_path)
+    }
+  }
+
+  // MultiALU (a second integer ALU sequencer, integer multiply on the first)
+  // with MultiFMA's second FP sequencer (FMA only)
+  case object MultiALUFMA extends VectorIssueStructure {
+    def generate(params: VectorParams) = {
+      require(!params.useIterativeIMul && params.useSegmentedIMul && !params.useScalarFPFMA)
+      val int_path = VXIssuePathParams(
+        name = "int",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("int0", integerFUs(false) ++ integerMAC(params.imaPipeDepth, true)),
+          VXSequencerParams("int1", integerALUs)
+        )
+      )
+      val fp_path = VXIssuePathParams(
+        name = "fp",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("fp0",
+            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.useMxConversion)),
+          VXSequencerParams("fp1", fpFMA(params.fmaPipeDepth, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA))
+        )
+      )
+      Seq(int_path, fp_path)
+    }
+  }
+
+  // MultiALUFMA with a second FP sequencer that also converts and compares (no
+  // div/sqrt), so both FP sequencers can take vfcvt/vfncvt: a requantizing
+  // GEMM epilogue's convert-multiply-convert splits across them instead of
+  // queueing its conversions on fp0
+  case object MultiALUFP2 extends VectorIssueStructure {
+    def generate(params: VectorParams) = {
+      require(!params.useIterativeIMul && params.useSegmentedIMul && !params.useScalarFPFMA)
+      val int_path = VXIssuePathParams(
+        name = "int",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("int0", integerFUs(false) ++ integerMAC(params.imaPipeDepth, true)),
+          VXSequencerParams("int1", integerALUs)
+        )
+      )
+      val fp_path = VXIssuePathParams(
+        name = "fp",
+        depth = params.vxissqEntries,
+        seqs = Seq(
+          VXSequencerParams("fp0",
+            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA, params.useMxConversion)),
+          VXSequencerParams("fp1", fpFMA(params.fmaPipeDepth, params.useElementwiseFP64, params.useSegmentedFPFMA, params.useMxFPFMA) ++
+            Seq(FPCmpFactory, FPConvFactory(params.useMxConversion)))
+        )
+      )
+      Seq(int_path, fp_path)
+    }
+  }
+
   case object MultiFMA extends VectorIssueStructure {
     def generate(params: VectorParams) = {
       require(!params.useScalarFPFMA)
@@ -350,6 +459,10 @@ case class VectorParams(
   vsissqEntries: Int = 0,
   vxissqEntries: Int = 0,
   vpissqEntries: Int = 0,
+  // OPU readouts (sf.vtmv.v.t): > 0 gives their sequencer an issue queue of its
+  // own, so readouts and sf.mm no longer wait behind each other in program order;
+  // 0 keeps them in the int issue queue
+  opuReadoutIssqEntries: Int = 0,
 
   dLen: Int = 64,
   mLen: Int = 64,
@@ -372,10 +485,19 @@ case class VectorParams(
   // the OPU's horizontal pipe (in_pipe_h/out_pipe_h) that this needs
   useOpuColReadout: Boolean = false,
 
-  // OPU array pipelining: its clusters are split into 2^n x 2^n sections,
-  // broadcast within a section and one register stage apart between sections.
-  // 0 is a broadcast array; -1, or log2(dLen/32), is fully systolic.
-  opuNSystolic: Int = -1,
+  // OPU array pipelining: N register stages cut each side of the cluster array
+  // into N+1 sections, broadcast within a section and a cycle apart between
+  // adjacent ones. 0 is the broadcast array; dLen/32 - 1 puts a stage between
+  // every two clusters.
+  opuNSystolic: Int = 0,
+  // OPU cell zero gating: each cell's int8 and FP8 datapaths see their
+  // operands, and the accumulator, only while doing a MAC of their kind
+  opuZeroGating: Boolean = false,
+  // OPU hierarchy: build the array of one OuterProductSection per systolic
+  // section (each holding its clusters and the stage registers into the next)
+  // instead of a flat array of clusters. Same timing; needs opuNSystolic > 0
+  // and sections of equal size.
+  opuSectionHier: Boolean = false,
 
   // for comparisons only
   hazardingMultiplier: Int = 0,
@@ -395,6 +517,17 @@ case class VectorParams(
   issStructure: VectorIssueStructure = VectorIssueStructure.Unified,
 
   tlBuffer: BufferParams = BufferParams.default,
+  // Loads and stores leave the vector unit on separate TileLink edges rather than
+  // merged by a crossbar onto one, so the tile can serve them in the same cycle
+  // when they go to different places (e.g. operand loads from the TCM while the
+  // stores go out to the L2)
+  tlSplitPorts: Boolean = false,
+  // With tlSplitPorts on Shuttle: the store edge leaves the tile on its own master
+  // port (the vector unit's tlNode) rather than sharing the tile crossbar's, so
+  // loads and stores stay on separate links to the system bus (and, with a banked
+  // L2, mostly to separate banks). Stores to this core's TCM then go out of the
+  // tile and back in through its slave port.
+  tlStoreTilePort: Boolean = false,
 
   // Add OPU to design
   useOpu : Boolean = false,
@@ -421,6 +554,7 @@ case class VectorParams(
 
   require(dLen >= 64, "dLen must be >= 64")
   require((dLen & (dLen - 1)) == 0, "dLen must be power of 2")
+  require(!tlStoreTilePort || tlSplitPorts, "tlStoreTilePort needs tlSplitPorts")
   require(mLen >= 64 && mLen <= 512, "mLen must be >= 64 and <= 512")
   require((mLen & (mLen - 1)) == 0, "mLen must be power of 2")
 }
@@ -453,7 +587,7 @@ trait HasVectorParams extends HasVectorConsts { this: HasCoreParameters =>
   def vrfBankBits = log2Ceil(vParams.vrfBanking)
   def lsiqIdBits = log2Ceil(vParams.vliqEntries.max(vParams.vsiqEntries))
   val debugIdSz = 16
-  def nRelease = vParams.issStructure.generate(vParams).map(_.seqs.size).reduce(_+_) + 2 + (if (useOpu) 1 else 0) // load/stores/opu
+  def nRelease = vParams.issStructure.generate(vParams).map(_.seqs.size).reduce(_+_) + 2 + (if (useOpu) 2 else 0) // load/stores/opu
 
   def getEgId(vreg: UInt, eidx: UInt, eew: UInt, bitwise: Bool): UInt = {
     val base = vreg << log2Ceil(egsPerVReg)

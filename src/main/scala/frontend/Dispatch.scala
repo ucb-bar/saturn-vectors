@@ -134,4 +134,16 @@ class VectorDispatcher(implicit p: Parameters) extends CoreModule()(p) with HasV
       hwacha_limiter.foreach(_.io.vat_release(r.bits) := true.B)
     }
   }
+
+  // +opu_trace=1: io.issue.ready's terms, every cycle an instruction is offered.
+  // vat = a free age tag; dis_r = the backend's vdq has room; mem_r = the VMU
+  // has room in its load (st=0) or store (st=1) instruction queue (vmu ops only)
+  val trace = PlusArg("opu_trace", docstring = "Print per-cycle OPU sequencer and dispatch stall reasons") =/= 0.U
+  val trace_cycle = RegInit(0.U(64.W))
+  trace_cycle := trace_cycle + 1.U
+  when (trace && io.issue.valid) {
+    printf("DIS: c=%d ir=%d vat=%d vat_free=%d dis_r=%d vmu=%d st=%d mem_r=%d hwacha=%d\n",
+      trace_cycle, io.issue.ready, vat_available, vat_available_count, io.dis.ready,
+      issue_inst.vmu, issue_inst.bits(5), io.mem.ready, hwacha_block)
+  }
 }

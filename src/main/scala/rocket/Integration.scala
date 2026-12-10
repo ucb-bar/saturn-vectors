@@ -25,7 +25,8 @@ class SaturnRocketUnit(implicit p: Parameters) extends RocketVectorUnit()(p) wit
   }
 
   val tl_if = LazyModule(new TLSplitInterface)
-  atlNode := TLBuffer(vParams.tlBuffer) := TLWidthWidget(mLenB) := tl_if.node
+  require(!vParams.tlStoreTilePort, "tlStoreTilePort is Shuttle-only")
+  tl_if.tlNodes.foreach { n => atlNode := TLBuffer(vParams.tlBuffer) := TLWidthWidget(mLenB) := n }
 
   override lazy val module = new SaturnRocketImpl
   class SaturnRocketImpl extends RocketVectorUnitModuleImp(this) with HasVectorParams with HasCoreParameters {

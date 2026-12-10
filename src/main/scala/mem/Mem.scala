@@ -11,21 +11,31 @@ import saturn.common._
 class LSIQEntry(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
   val op = new VectorMemMacroOp
   def bound_all = op.mop =/= mopUnit
+  // The bytes accessed within op.page, the page of the first accessed element
+  // (vstart's): start_offset differs from op.base_offset (element 0's offset)
+  // when vstart > 0, e.g. the second half of a page-crossing access, which the
+  // frontend fissions at the page boundary
+  val start_offset = UInt(pgIdxBits.W)
   val bound_offset = UInt(pgIdxBits.W)
+  // The access runs past its page into the next one; bound_offset is then
+  // clamped to the page's end, so the next page counts as wholly covered
+  val crosses_page = Bool()
   val ld_dep_mask = Vec(vParams.vliqEntries, Bool())
   val st_dep_mask = Vec(vParams.vsiqEntries, Bool())
 
+  def coversNextPage(page: UInt) = crosses_page && page === op.page + 1.U
+
   def containsBlock(addr: UInt) = {
     val cl = addr(pgIdxBits-1,lgCacheBlockBytes)
-    val base_cl = op.base_offset >> lgCacheBlockBytes
+    val base_cl = start_offset >> lgCacheBlockBytes
     val bound_cl = bound_offset >> lgCacheBlockBytes
-    (((addr >> pgIdxBits) === op.page) && (base_cl <= cl && bound_cl >= cl)) || bound_all
-
+    (((addr >> pgIdxBits) === op.page) && (base_cl <= cl && bound_cl >= cl)) || bound_all ||
+      coversNextPage(addr >> pgIdxBits)
   }
   def overlaps(other: LSIQEntry) = {
-    (op.page === other.op.page) && (bound_all || other.bound_all || (
-      (op.base_offset <= other.bound_offset && bound_offset >= other.op.base_offset)
-    ))
+    ((op.page === other.op.page) && (bound_all || other.bound_all || (
+      (start_offset <= other.bound_offset && bound_offset >= other.start_offset)
+    ))) || coversNextPage(other.op.page) || other.coversNextPage(op.page)
   }
 }
 
@@ -162,12 +172,20 @@ class VectorMemUnit(sgSize: Option[BigInt] = None)(implicit p: Parameters) exten
   val siq_sss_valid = !siq_sss(siq_sss_ptr) && siq_valids(siq_sss_ptr)
   val siq_sas_valid = !siq_sas(siq_sas_ptr) && siq_valids(siq_sas_ptr)
 
-  val enq_bound_max = (((io.enq.bits.nf +& 1.U) * io.enq.bits.vl) << io.enq.bits.elem_size) + io.enq.bits.base_offset - 1.U
-  val enq_bound = Mux((enq_bound_max >> pgIdxBits) =/= 0.U, ~(0.U(pgIdxBits.W)), enq_bound_max)
+  // The op's bytes from vstart to vl, relative to op.page (vstart's element's page)
+  val enq_elem_bytes = (io.enq.bits.nf +& 1.U) << io.enq.bits.elem_size
+  val enq_start_max = io.enq.bits.base_offset +& io.enq.bits.vstart * enq_elem_bytes
+  val enq_page_skip = (enq_start_max >> pgIdxBits) << pgIdxBits
+  val enq_start = enq_start_max(pgIdxBits-1, 0)
+  val enq_bound_max = io.enq.bits.base_offset +& io.enq.bits.vl * enq_elem_bytes - 1.U - enq_page_skip
+  val enq_crosses_page = (enq_bound_max >> pgIdxBits) =/= 0.U
+  val enq_bound = Mux(enq_crosses_page, ~(0.U(pgIdxBits.W)), enq_bound_max)
 
   when (liq_enq_fire) {
     liq(liq_enq_ptr).op := io.enq.bits
+    liq(liq_enq_ptr).start_offset := enq_start
     liq(liq_enq_ptr).bound_offset := enq_bound
+    liq(liq_enq_ptr).crosses_page := enq_crosses_page
     liq(liq_enq_ptr).st_dep_mask := siq_valids
     liq_las(liq_enq_ptr) := false.B
     ptrIncr(liq_enq_ptr, vParams.vliqEntries)
@@ -185,7 +203,9 @@ class VectorMemUnit(sgSize: Option[BigInt] = None)(implicit p: Parameters) exten
 
   when (siq_enq_fire) {
     siq(siq_enq_ptr).op := io.enq.bits
+    siq(siq_enq_ptr).start_offset := enq_start
     siq(siq_enq_ptr).bound_offset := enq_bound
+    siq(siq_enq_ptr).crosses_page := enq_crosses_page
     siq(siq_enq_ptr).ld_dep_mask := liq_valids
     siq_sss(siq_enq_ptr) := false.B
     siq_sas(siq_enq_ptr) := false.B

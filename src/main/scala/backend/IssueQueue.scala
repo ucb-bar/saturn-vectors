@@ -15,12 +15,14 @@ class IssueQueue(depth: Int, nSeqs: Int)(implicit p: Parameters) extends CoreMod
     val enq = Flipped(Decoupled(new IssueQueueInst(nSeqs)))
     val deq = Decoupled(new IssueQueueInst(nSeqs))
     val hazards = Output(Vec(depth, Valid(new InstructionHazard)))
+    val peek = Output(Vec(depth, Valid(new IssueQueueInst(nSeqs)))) // the queued instructions
   })
 
   if (depth > 0) {
     val q = Module(new DCEQueue(new IssueQueueInst(nSeqs), depth, pipe=true))
     q.io.enq <> io.enq
     io.deq <> q.io.deq
+    io.peek := q.io.peek
 
     q.io.peek.zip(io.hazards).foreach { case (e,h) =>
       h.valid    := e.valid
