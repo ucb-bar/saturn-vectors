@@ -73,12 +73,16 @@ class IterativeIntegerDivider(supportsMul: Boolean)(implicit p: Parameters) exte
   }
 
   div.io.req.bits.fn := ctrl_fn
+  // The unsigned operand must be zero-extended from its element width, not passed
+  // raw. For a .vx op the "element" is the full XLEN scalar, so passing it raw feeds
+  // the divide unit the whole scalar instead of its low SEW bits (a vdivu.vx / vremu.vx
+  // with a scalar whose bits above SEW are set then divides by the wrong, larger value).
   div.io.req.bits.in1 := Mux(ctrl_swapvdv2, io.iss.op.rvd_elem, Mux(ctrl_sign2,
     sextElem(io.iss.op.rvs2_elem, io.iss.op.rvs2_eew),
-    io.iss.op.rvs2_elem))
+    zextElem(io.iss.op.rvs2_elem, io.iss.op.rvs2_eew)))
   div.io.req.bits.in2 := Mux(ctrl_sign1,
     sextElem(io.iss.op.rvs1_elem, io.iss.op.rvs1_eew),
-    io.iss.op.rvs1_elem)
+    zextElem(io.iss.op.rvs1_elem, io.iss.op.rvs1_eew))
   div.io.req.bits.dw  := DW_64
   div.io.req.bits.tag := DontCare
 
@@ -102,8 +106,8 @@ class IterativeIntegerDivider(supportsMul: Boolean)(implicit p: Parameters) exte
       op.rvs2_elem, op.rvd_elem)
     val rounding_incr = VecInit.tabulate(4)({ eew => RoundingIncrement(op.vxrm, prod((8 << eew)-1,0)) })(op.vd_eew)
     val smul = VecInit.tabulate(4)({ eew => prod >> ((8 << eew) - 1) })(op.vd_eew) + Cat(0.U(1.W), rounding_incr).asSInt
-    val smul_clip_neg = VecInit.tabulate(4)({ eew => (-1 << ((8 << eew)-1)).S })(op.vd_eew)
-    val smul_clip_pos = VecInit.tabulate(4)({ eew => ((1 << ((8 << eew)-1)) - 1).S })(op.vd_eew)
+    val smul_clip_neg = VecInit.tabulate(4)({ eew => (-(BigInt(1) << ((8 << eew)-1))).S })(op.vd_eew)
+    val smul_clip_pos = VecInit.tabulate(4)({ eew => ((BigInt(1) << ((8 << eew)-1)) - 1).S })(op.vd_eew)
     val smul_clip_hi = smul > smul_clip_pos
     val smul_clip_lo = smul < smul_clip_neg
     val smul_clipped = Mux(smul_clip_hi, smul_clip_pos, 0.S) | Mux(smul_clip_lo, smul_clip_neg, 0.S) | Mux(!smul_clip_hi && !smul_clip_lo, smul, 0.S)
@@ -131,5 +135,5 @@ class IterativeIntegerDivider(supportsMul: Boolean)(implicit p: Parameters) exte
   last := io.write.fire
 
   io.acc := false.B
-  io.tail := false.B
+  io.tail := op.tail
 }
