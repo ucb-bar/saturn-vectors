@@ -22,13 +22,27 @@
 // does. Its rounding differs from vtscale's (one per k within a block, one per
 // block into C), so its hash differs; VERIFY checks it against that model.
 //
+// vtadd (variant mxfp8ta, vme_mxgemm_ta; useOpuTileAdd): per 32-k block, the
+// unscaled sf.mm into scratch tiles 0 and 1 (C rows m0.., columns n0.. and
+// n0+te..), then vtscale gives result tiles 2 and 3 the block's scales and
+// vtadd folds 0 into 2 and 1 into 3, scaled and rounded once into FP32 -- the
+// software variant's rounding, so its hash must equal mxfp8sw's. Only two tiles
+// take sf.mm, so it covers te x 2te of C per pass. -DVME_NO_VTADD leaves it out
+// (spike: --isa=..._xvtadd, which implies xvtscale).
+//
 // Prints, per run: MXGEMM <name> <variant> M N K cycles hash, and the timed
 // call's mcycle window (MXW ...) for the +opu_trace=1 analysis (opacc_util.py).
 // VERIFY=1 (default) also checks C bit-exact against a scalar reference; it's
 // slow in RTL simulation, so RTL runs use -DVERIFY=0 and compare hashes with
-// spike's (spike --isa=..._xvtscale: the same per-k FMA and vtscale).
+// spike's (spike --isa=..._xvtadd: the same per-k FMA, vtscale and vtadd).
 //
 // -DVME_TCM_BASE=0x70000000: A, B and the scales in the core's TCM.
+// -DVME_KSWEEP: instead of the shapes below, K = 32..512 at M = N = 4 TE, every
+// mode (results/ in this directory); -DMAX_M=256 -DMAX_N=256 for TE 32 and 64.
+//
+// Readouts keep one C row pointer per output block, bumped by N per tile row:
+// recomputing the row address (a mul for a runtime N) made the readout loop
+// scalar-issue bound at ~12-19 cycles a row against a vse32's 8.
 
 #include <stdio.h>
 #include <stdint.h>
@@ -39,10 +53,18 @@
 #ifndef VERIFY
 #define VERIFY 1
 #endif
+#ifndef MAX_M  // -DMAX_M=256 -DMAX_N=256 for the K sweep at TE 32 / 64 (M = N = 4 TE)
 #define MAX_M 64
+#endif
+#ifndef MAX_N
 #define MAX_N 64
+#endif
 #define MAX_K 512
 #define BLK 32
+// DeepSeek-V3 style (arXiv 2412.19437, 3.3.2): FP32 scales per 1 x 128 activation
+// tile (row m, 128 k) and per 128 x 128 weight block (128 k, 128 n)
+#define DSBLK 128
+#define DS_NWB ((MAX_N + DSBLK - 1) / DSBLK)
 
 static inline size_t rdcycle(void) { size_t c; asm volatile("csrr %0, mcycle" : "=r"(c)); return c; }
 
@@ -66,6 +88,9 @@ static uint32_t* const sbf = (uint32_t*)((VME_TCM_BASE) + MAX_K * (MAX_M + MAX_N
 #else
 static uint32_t sbf[(MAX_K / BLK) * MAX_N] __attribute__((aligned(64)));
 #endif
+
+static float dsa[(MAX_K / DSBLK) * MAX_M] __attribute__((aligned(64)));  // [k/128][m]
+static float dsw[(MAX_K / DSBLK) * DS_NWB] __attribute__((aligned(64)));  // [k/128][n/128]
 
 static uint32_t lcg_state = 1;
 static uint32_t lcg(void) { lcg_state = lcg_state * 1664525u + 1013904223u; return lcg_state >> 8; }
@@ -105,12 +130,16 @@ static void vme_mxgemm_2x2(uint32_t* c, size_t M, size_t N, size_t K, size_t te,
         }
       }
       vme_vsettnt_e32w1(te);
-      for (size_t r = 0; r < te; r++) {
-        for (size_t t = 0; t < 4; t++) {
-          uint32_t* dst = c + (m0 + (t >> 1) * te + r) * N + n0 + (t & 1) * te;
-          VME_VTMV_V_T(16, vme_tss(t, VME_TSS_ROW, r));
-          asm volatile("vse32.v v16, (%0)" : : "r"(dst) : "memory");
-        }
+      // C row pointers bumped per row and the 4 tiles unrolled: recomputing each
+      // tile row's address (with a mul when N isn't a constant) made this loop
+      // scalar-issue bound, ~12-19 cycles a row against a vse32's 8
+      uint32_t* d0 = c + m0 * N + n0;  // tiles 0, 1: C rows m0..
+      uint32_t* d2 = d0 + te * N;      // tiles 2, 3: C rows m0+te..
+      for (size_t r = 0; r < te; r++, d0 += N, d2 += N) {
+        VME_VTMV_V_T(16, vme_tss(0, VME_TSS_ROW, r)); asm volatile("vse32.v v16, (%0)" : : "r"(d0) : "memory");
+        VME_VTMV_V_T(16, vme_tss(1, VME_TSS_ROW, r)); asm volatile("vse32.v v16, (%0)" : : "r"(d0 + te) : "memory");
+        VME_VTMV_V_T(16, vme_tss(2, VME_TSS_ROW, r)); asm volatile("vse32.v v16, (%0)" : : "r"(d2) : "memory");
+        VME_VTMV_V_T(16, vme_tss(3, VME_TSS_ROW, r)); asm volatile("vse32.v v16, (%0)" : : "r"(d2 + te) : "memory");
       }
     }
   }
@@ -149,19 +178,22 @@ static void vme_mxgemm_2x2_sw(uint32_t* c, size_t M, size_t N, size_t K, size_t 
         const uint8_t* sap = sa + (kb / BLK) * M + m0;
         asm volatile("vle32.v v4, (%0)" : : "r"(sbp) : "memory");
         asm volatile("vle32.v v8, (%0)" : : "r"(sbp + te) : "memory");
-        for (size_t r = 0; r < te; r++) {
-          for (size_t t = 0; t < 4; t++) {
-            uint32_t* dst = c + (m0 + (t >> 1) * te + r) * N + n0 + (t & 1) * te;
-            long ea = ((long)sap[(t >> 1) * te + r] - 127) << 23;
-            VME_VTMV_V_T(16, vme_tss(t, VME_TSS_ROW, r));
-            if (t & 1) asm volatile("vadd.vx v20, v8, %0" : : "r"(ea));
-            else       asm volatile("vadd.vx v20, v4, %0" : : "r"(ea));
-            if (kb == 0)
-              asm volatile("vfmul.vv v24, v16, v20\n\tvse32.v v24, (%0)" : : "r"(dst) : "memory");
-            else
-              asm volatile("vle32.v v24, (%0)\n\tvfmacc.vv v24, v20, v16\n\tvse32.v v24, (%0)"
-                           : : "r"(dst) : "memory");
-          }
+        // (C row pointers bumped per row, tiles unrolled: see vme_mxgemm_2x2)
+        uint32_t* d0 = c + m0 * N + n0;
+        uint32_t* d2 = d0 + te * N;
+        for (size_t r = 0; r < te; r++, d0 += N, d2 += N) {
+          const long ea0 = ((long)sap[r] - 127) << 23, ea1 = ((long)sap[te + r] - 127) << 23;
+#define MXSW_ROW(t, VB, ea, dst)                                                                  \
+          VME_VTMV_V_T(16, vme_tss(t, VME_TSS_ROW, r));                                           \
+          asm volatile("vadd.vx v20, " VB ", %0" : : "r"(ea));                                    \
+          if (kb == 0)                                                                            \
+            asm volatile("vfmul.vv v24, v16, v20\n\tvse32.v v24, (%0)" : : "r"(dst) : "memory");   \
+          else                                                                                    \
+            asm volatile("vle32.v v24, (%0)\n\tvfmacc.vv v24, v20, v16\n\tvse32.v v24, (%0)"        \
+                         : : "r"(dst) : "memory");
+          MXSW_ROW(0, "v4", ea0, d0) MXSW_ROW(1, "v8", ea0, d0 + te)
+          MXSW_ROW(2, "v4", ea1, d2) MXSW_ROW(3, "v8", ea1, d2 + te)
+#undef MXSW_ROW
         }
       }
     }
@@ -169,8 +201,166 @@ static void vme_mxgemm_2x2_sw(uint32_t* c, size_t M, size_t N, size_t K, size_t 
   VME_VTDISCARD();
 }
 
-enum { MODE_FP8, MODE_MXFP8, MODE_MXFP8_SW, N_MODES };
-static const char* mode_names[N_MODES] = {"fp8", "mxfp8", "mxfp8sw"};
+// DeepSeek-V3 fine-grained FP8 with the scaling in software, as the paper does on
+// the CUDA cores (variant ds8sw): per 128-k block, unscaled sf.mm into freshly
+// zeroed tiles -- the OPU's per-k FP32 accumulation, so no extra promotion
+// interval is needed -- then each tile row out to v16 and into C in FP32, times
+// s = sa[m] * sw (FP32, the row's activation scale times the 128 x 128 weight
+// block's, one scalar since 2 te <= 128): vfmul.vf on the first block, vfmacc.vf
+// into the loaded C row after that. The OPU idles while a block's rows are scaled.
+static void vme_dsgemm_2x2_sw(uint32_t* c, size_t M, size_t N, size_t K, size_t te,
+                              int fmt_a, int fmt_b) {
+  for (size_t m0 = 0; m0 < M; m0 += 2*te) {
+    for (size_t n0 = 0; n0 < N; n0 += 2*te) {
+      for (size_t kb = 0; kb < K; kb += DSBLK) {
+        if (fmt_b) vme_vsettnt_e8w4_alt(te); else vme_vsettnt_e8w4(te);
+        vme_vsettm(te);
+        vme_vsettk(4);
+        VME_VTZERO(0); VME_VTZERO(1); VME_VTZERO(2); VME_VTZERO(3);
+        for (size_t k0 = kb; k0 < kb + DSBLK; k0 += 4) {
+          const uint8_t* a0 = at + k0*M + m0;
+          const uint8_t* bb = bm + k0*N + n0;
+          vme_load_k4(a0, a0 + te, bb, bb + te, M, N, 4);
+          if (fmt_a) {
+            VME_MM_E5_E4(0, 0, 16); VME_MM_E5_E4(1, 0, 24);
+            VME_MM_E5_E4(2, 8, 16); VME_MM_E5_E4(3, 8, 24);
+          } else {
+            VME_MM_E4_E4(0, 0, 16); VME_MM_E4_E4(1, 0, 24);
+            VME_MM_E4_E4(2, 8, 16); VME_MM_E4_E4(3, 8, 24);
+          }
+        }
+        vme_vsettnt_e32w1(te);
+        const float w = dsw[(kb / DSBLK) * DS_NWB + n0 / DSBLK];
+        const float* sap = dsa + (kb / DSBLK) * M + m0;
+        // (C row pointers bumped per row, tiles unrolled: see vme_mxgemm_2x2)
+        uint32_t* d0 = c + m0 * N + n0;
+        uint32_t* d2 = d0 + te * N;
+        for (size_t r = 0; r < te; r++, d0 += N, d2 += N) {
+          const float s0 = sap[r] * w, s1 = sap[te + r] * w;
+#define DSSW_ROW(t, s, dst)                                                                       \
+          VME_VTMV_V_T(16, vme_tss(t, VME_TSS_ROW, r));                                           \
+          if (kb == 0)                                                                            \
+            asm volatile("vfmul.vf v24, v16, %1\n\tvse32.v v24, (%0)" : : "r"(dst), "f"(s) : "memory"); \
+          else                                                                                    \
+            asm volatile("vle32.v v24, (%0)\n\tvfmacc.vf v24, %1, v16\n\tvse32.v v24, (%0)"        \
+                         : : "r"(dst), "f"(s) : "memory");
+          DSSW_ROW(0, s0, d0) DSSW_ROW(1, s0, d0 + te)
+          DSSW_ROW(2, s1, d2) DSSW_ROW(3, s1, d2 + te)
+#undef DSSW_ROW
+        }
+      }
+    }
+  }
+  VME_VTDISCARD();
+}
+
+#ifndef VME_NO_VTADD
+// MXFP8 with vtadd (see the top): scratch tiles 0, 1 accumulate a block unscaled,
+// A rows in v0, v2, v4, v6, the two B column blocks' in v16.. and v24..; the
+// block's row scales go to v8 and its column scales to v10 / v12 (free during
+// the k-steps), then into result tiles 2, 3 by vtscale, and vtadd folds 0 -> 2
+// and 1 -> 3. M a multiple of te, N of 2*te.
+static void vme_mxgemm_ta(uint32_t* c, size_t M, size_t N, size_t K, size_t te,
+                          int fmt_a, int fmt_b) {
+  for (size_t m0 = 0; m0 < M; m0 += te) {
+    for (size_t n0 = 0; n0 < N; n0 += 2*te) {
+      if (fmt_b) vme_vsettnt_e8w4_alt(te); else vme_vsettnt_e8w4(te);
+      vme_vsettm(te);
+      vme_vsettk(4);
+      VME_VTZERO(2); VME_VTZERO(3);
+      for (size_t kb = 0; kb < K; kb += BLK) {
+        VME_VTZERO(0); VME_VTZERO(1);  // (also resets their scales: unscaled sf.mm)
+        for (size_t k0 = kb; k0 < kb + BLK; k0 += 4) {
+          const uint8_t* a0 = at + k0*M + m0;
+          const uint8_t* b0 = bm + k0*N + n0;
+          const uint8_t* b1 = b0 + te;
+          VME_LOAD_ROW("v0", a0);       VME_LOAD_ROW("v16", b0);       VME_LOAD_ROW("v24", b1);
+          VME_LOAD_ROW("v2", a0 + M);   VME_LOAD_ROW("v18", b0 + N);   VME_LOAD_ROW("v26", b1 + N);
+          VME_LOAD_ROW("v4", a0 + 2*M); VME_LOAD_ROW("v20", b0 + 2*N); VME_LOAD_ROW("v28", b1 + 2*N);
+          VME_LOAD_ROW("v6", a0 + 3*M); VME_LOAD_ROW("v22", b0 + 3*N); VME_LOAD_ROW("v30", b1 + 3*N);
+          if (fmt_a) { VME_MM_E5_E4(0, 0, 16); VME_MM_E5_E4(1, 0, 24); }
+          else       { VME_MM_E4_E4(0, 0, 16); VME_MM_E4_E4(1, 0, 24); }
+        }
+        const uint8_t* sa_p = sa + (kb / BLK) * M + m0;
+        const uint8_t* sb_p = sb + (kb / BLK) * N + n0;
+        VME_LOAD_ROW("v8", sa_p); VME_LOAD_ROW("v10", sb_p); VME_LOAD_ROW("v12", sb_p + te);
+        VME_VTSCALE(vme_tss(2, VME_TSS_ROW, 0), 8);  VME_VTSCALE(vme_tss(3, VME_TSS_ROW, 0), 8);
+        VME_VTSCALE(vme_tss(2, VME_TSS_COL, 0), 10); VME_VTSCALE(vme_tss(3, VME_TSS_COL, 0), 12);
+        VME_VTADD(2, 0); VME_VTADD(3, 1);
+      }
+      vme_vsettnt_e32w1(te);
+      // (C row pointer bumped per row, tiles unrolled: see vme_mxgemm_2x2)
+      uint32_t* d = c + m0 * N + n0;
+      for (size_t r = 0; r < te; r++, d += N) {
+        VME_VTMV_V_T(16, vme_tss(2, VME_TSS_ROW, r)); asm volatile("vse32.v v16, (%0)" : : "r"(d) : "memory");
+        VME_VTMV_V_T(16, vme_tss(3, VME_TSS_ROW, r)); asm volatile("vse32.v v16, (%0)" : : "r"(d + te) : "memory");
+      }
+    }
+  }
+  VME_VTDISCARD();
+}
+
+// DeepSeek-V3 fine-grained FP8 with vtadd and FP32 row scales (variant ds8ta;
+// useOpuTileAdd, vtscale under e32w1): per 128-k block, unscaled sf.mm into
+// scratch tiles 0, 1; then, at the tile-move vtype, the block's row factors
+// f[m] = sa[m] * sw (vle32 + vfmul.vf, v8..v11) go to result tiles 2 and 3 by
+// vtscale, and vtadd folds 0 -> 2 and 1 -> 3 times f, rounded once into FP32 --
+// ds8sw's rounding, so its hash must equal ds8sw's. M a multiple of te, N of 2*te
+// (2 te <= 128, so one weight block per pass).
+static void vme_dsgemm_ta(uint32_t* c, size_t M, size_t N, size_t K, size_t te,
+                          int fmt_a, int fmt_b) {
+  for (size_t m0 = 0; m0 < M; m0 += te) {
+    for (size_t n0 = 0; n0 < N; n0 += 2*te) {
+      if (fmt_b) vme_vsettnt_e8w4_alt(te); else vme_vsettnt_e8w4(te);
+      vme_vsettm(te);
+      vme_vsettk(4);
+      VME_VTZERO(2); VME_VTZERO(3);
+      for (size_t kb = 0; kb < K; kb += DSBLK) {
+        if (kb) {
+          if (fmt_b) vme_vsettnt_e8w4_alt(te); else vme_vsettnt_e8w4(te);
+          vme_vsettm(te);
+          vme_vsettk(4);
+        }
+        VME_VTZERO(0); VME_VTZERO(1);
+        for (size_t k0 = kb; k0 < kb + DSBLK; k0 += 4) {
+          const uint8_t* a0 = at + k0*M + m0;
+          const uint8_t* b0 = bm + k0*N + n0;
+          const uint8_t* b1 = b0 + te;
+          VME_LOAD_ROW("v0", a0);       VME_LOAD_ROW("v16", b0);       VME_LOAD_ROW("v24", b1);
+          VME_LOAD_ROW("v2", a0 + M);   VME_LOAD_ROW("v18", b0 + N);   VME_LOAD_ROW("v26", b1 + N);
+          VME_LOAD_ROW("v4", a0 + 2*M); VME_LOAD_ROW("v20", b0 + 2*N); VME_LOAD_ROW("v28", b1 + 2*N);
+          VME_LOAD_ROW("v6", a0 + 3*M); VME_LOAD_ROW("v22", b0 + 3*N); VME_LOAD_ROW("v30", b1 + 3*N);
+          if (fmt_a) { VME_MM_E5_E4(0, 0, 16); VME_MM_E5_E4(1, 0, 24); }
+          else       { VME_MM_E4_E4(0, 0, 16); VME_MM_E4_E4(1, 0, 24); }
+        }
+        const float w = dsw[(kb / DSBLK) * DS_NWB + n0 / DSBLK];
+        const float* sap = dsa + (kb / DSBLK) * M + m0;
+        vme_vsettnt_e32w1(te);
+        vme_vsettm(te);  // (a new mtype clears tm; vtscale and vtadd cover tm rows)
+        asm volatile("vle32.v v8, (%0)\n\tvfmul.vf v8, v8, %1" : : "r"(sap), "f"(w) : "memory");
+        VME_VTSCALE(vme_tss(2, VME_TSS_ROW, 0), 8); VME_VTSCALE(vme_tss(3, VME_TSS_ROW, 0), 8);
+        VME_VTADD(2, 0); VME_VTADD(3, 1);
+      }
+      vme_vsettnt_e32w1(te);
+      // (C row pointer bumped per row, tiles unrolled: see vme_mxgemm_2x2)
+      uint32_t* d = c + m0 * N + n0;
+      for (size_t r = 0; r < te; r++, d += N) {
+        VME_VTMV_V_T(16, vme_tss(2, VME_TSS_ROW, r)); asm volatile("vse32.v v16, (%0)" : : "r"(d) : "memory");
+        VME_VTMV_V_T(16, vme_tss(3, VME_TSS_ROW, r)); asm volatile("vse32.v v16, (%0)" : : "r"(d + te) : "memory");
+      }
+    }
+  }
+  VME_VTDISCARD();
+}
+#endif
+
+enum { MODE_FP8, MODE_MXFP8, MODE_MXFP8_SW, MODE_DS_SW, MODE_MXFP8_TA, MODE_DS_TA, N_ALL_MODES };
+static const char* mode_names[N_ALL_MODES] = {"fp8", "mxfp8", "mxfp8sw", "ds8sw", "mxfp8ta", "ds8ta"};
+#ifdef VME_NO_VTADD
+#define N_MODES MODE_MXFP8_TA
+#else
+#define N_MODES N_ALL_MODES
+#endif
 
 #if VERIFY
 // --- scalar reference: exact scaled product, one RNE rounding into FP32 per k ---
@@ -211,6 +401,19 @@ static uint32_t ref_sw(size_t i, size_t j, size_t M, size_t N, size_t K) {
   }
   return acc;
 }
+// ds8sw: per 128-k block, the unscaled products one rounding per k from +0, then
+// that block sum times s = sa * sw (rounded to FP32, as the kernel's fmul.s),
+// one rounding into C (vfmul / vfmacc: the exact product, rounded once)
+static uint32_t ref_ds(size_t i, size_t j, size_t M, size_t N, size_t K) {
+  uint32_t acc = 0;
+  for (size_t kb = 0; kb < K; kb += DSBLK) {
+    uint32_t blk = 0;
+    for (size_t k = kb; k < kb + DSBLK; k++) blk = ref_step(blk, a_d[k*M + i] * b_d[k*N + j]);
+    volatile float s = dsa[(kb/DSBLK)*M + i] * dsw[(kb/DSBLK)*DS_NWB + j/DSBLK];
+    acc = ref_step(acc, (double)u2f(blk) * (double)s);
+  }
+  return acc;
+}
 static int verify(size_t M, size_t N, size_t K, int fmt_a, int fmt_b, int mode) {
   int scaled = mode == MODE_MXFP8;
   for (size_t k = 0; k < K; k++) {
@@ -221,7 +424,9 @@ static int verify(size_t M, size_t N, size_t K, int fmt_a, int fmt_b, int mode) 
   for (size_t i = 0; i < M; i++)
     for (size_t j = 0; j < N; j++) {
       uint32_t acc = 0;
-      if (mode == MODE_MXFP8_SW) acc = ref_sw(i, j, M, N, K);
+      // vtadd rounds as the software variant does
+      if (mode == MODE_MXFP8_SW || mode == MODE_MXFP8_TA) acc = ref_sw(i, j, M, N, K);
+      else if (mode == MODE_DS_SW || mode == MODE_DS_TA) acc = ref_ds(i, j, M, N, K);
       else for (size_t k = 0; k < K; k++) acc = ref_step(acc, a_d[k*M + i] * b_d[k*N + j]);
       if (acc != c_vme[i*N + j] && failed++ < 4)
         printf("FAILED at C[%lu][%lu]: got 0x%08x expected 0x%08x\n", i, j, c_vme[i*N + j], acc);
@@ -230,9 +435,15 @@ static int verify(size_t M, size_t N, size_t K, int fmt_a, int fmt_b, int mode) 
 }
 #endif
 
+// FNV-1a over C's bytes; -DVME_HASH_WORDS: over 32-bit words instead, a quarter
+// of the scalar work, which dominates RTL simulation time at M = N = 256
 static uint32_t fnv(const uint32_t* c, size_t n) {
   uint32_t h = 2166136261u;
+#ifdef VME_HASH_WORDS
+  for (size_t i = 0; i < n; i++) h = (h ^ c[i]) * 16777619u;
+#else
   for (size_t i = 0; i < n; i++) for (int b = 0; b < 32; b += 8) h = (h ^ ((c[i] >> b) & 0xff)) * 16777619u;
+#endif
   return h;
 }
 
@@ -240,6 +451,11 @@ static const char* fmt_names[4] = {"e4m3.e4m3", "e4m3.e5m2", "e5m2.e4m3", "e5m2.
 
 static void gemm(int mode, size_t M, size_t N, size_t K, size_t te, int fmt_a, int fmt_b) {
   if (mode == MODE_MXFP8_SW) vme_mxgemm_2x2_sw(c_vme, M, N, K, te, fmt_a, fmt_b);
+  else if (mode == MODE_DS_SW) vme_dsgemm_2x2_sw(c_vme, M, N, K, te, fmt_a, fmt_b);
+#ifndef VME_NO_VTADD
+  else if (mode == MODE_MXFP8_TA) vme_mxgemm_ta(c_vme, M, N, K, te, fmt_a, fmt_b);
+  else if (mode == MODE_DS_TA) vme_dsgemm_ta(c_vme, M, N, K, te, fmt_a, fmt_b);
+#endif
   else vme_mxgemm_2x2(c_vme, M, N, K, te, fmt_a, fmt_b, mode == MODE_MXFP8);
 }
 
@@ -263,6 +479,11 @@ static int run(size_t M, size_t N, size_t K, size_t te, int v, int mode) {
 #endif
 }
 
+static float u2f_scale(uint32_t e, uint32_t m) {
+  uint32_t u = ((uint32_t)(123 + e % 9) << 23) | (m & 0x7fffff);
+  float f; memcpy(&f, &u, 4); return f;
+}
+
 int main(void) {
   size_t te = vme_vsettnt_e32w1((size_t)-1);
   if (2 * te > MAX_M) { printf("TE %lu too large\n", te); exit(1); }
@@ -273,11 +494,26 @@ int main(void) {
   for (size_t i = 0; i < (MAX_K / BLK) * MAX_M; i++) sa[i] = 119 + lcg() % 17;
   for (size_t i = 0; i < (MAX_K / BLK) * MAX_N; i++) sb[i] = 119 + lcg() % 17;
   for (size_t i = 0; i < (MAX_K / BLK) * MAX_N; i++) sbf[i] = (uint32_t)sb[i] << 23;
+  // FP32 scales 2^-4..2^4 with random significands (the paper's max-abs scales are general FP32)
+  for (size_t i = 0; i < (MAX_K / DSBLK) * MAX_M; i++) dsa[i] = u2f_scale(lcg(), lcg());
+  for (size_t i = 0; i < (MAX_K / DSBLK) * DS_NWB; i++) dsw[i] = u2f_scale(lcg(), lcg());
 
   int any_failed = 0;
-  // every format pair, small
+#ifdef VME_KSWEEP
+  // K sweep at M = N = 4 TE, e4m3 x e4m3, every mode (the DeepSeek ones at K a
+  // multiple of 128): the opacc-utilization sweeps (needs MAX_M, MAX_N >= 4 TE)
+  if (4 * te > MAX_M || 4 * te > MAX_N) { printf("TE %lu too large for the K sweep\n", te); exit(1); }
+  static const size_t ks[] = {32, 64, 128, 256, 512};
+  for (size_t i = 0; i < sizeof(ks) / sizeof(ks[0]); i++)
+    for (int s = 0; s < N_MODES; s++) {
+      if ((s == MODE_DS_SW || s == MODE_DS_TA) && ks[i] % DSBLK) continue;
+      any_failed |= run(4 * te, 4 * te, ks[i], te, 0, s);
+    }
+  return any_failed;
+#endif
+  // every format pair, small (K = 128: one ds8 block)
   for (int v = 0; v < 4; v++)
-    for (int s = 0; s < N_MODES; s++) any_failed |= run(2 * te, 2 * te, 64, te, v, s);
+    for (int s = 0; s < N_MODES; s++) any_failed |= run(2 * te, 2 * te, 128, te, v, s);
   // timing shapes, e4m3 x e4m3
   static const size_t shapes[][3] = {{32, 32, 512}, {64, 64, 256}, {64, 64, 512}};
   for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {

@@ -86,14 +86,18 @@ static inline void vme_gemm_2x2(void* c, const uint8_t* at, const uint8_t* b,
           }
         }
       }
-      // write back 32-bit results row by row
+      // write back 32-bit results row by row: C row pointers bumped per row and
+      // the 4 tiles unrolled -- recomputing each tile row's address (a mul for a
+      // runtime N) made this loop scalar-issue bound, ~12-19 cycles a row
+      // against a vse32's 8
       vme_vsettnt_e32w1(te);
-      for (size_t r = 0; r < te; r++) {
-        for (size_t t = 0; t < 4; t++) {
-          uint32_t* dst = cw + (m0 + (t >> 1) * te + r) * N + n0 + (t & 1) * te;
-          VME_VTMV_V_T(16, vme_tss(t, VME_TSS_ROW, r));
-          asm volatile("vse32.v v16, (%0)" : : "r"(dst) : "memory");
-        }
+      uint32_t* d0 = cw + m0 * N + n0;  // tiles 0, 1: C rows m0..
+      uint32_t* d2 = d0 + te * N;       // tiles 2, 3: C rows m0+te..
+      for (size_t r = 0; r < te; r++, d0 += N, d2 += N) {
+        VME_VTMV_V_T(16, vme_tss(0, VME_TSS_ROW, r)); asm volatile("vse32.v v16, (%0)" : : "r"(d0) : "memory");
+        VME_VTMV_V_T(16, vme_tss(1, VME_TSS_ROW, r)); asm volatile("vse32.v v16, (%0)" : : "r"(d0 + te) : "memory");
+        VME_VTMV_V_T(16, vme_tss(2, VME_TSS_ROW, r)); asm volatile("vse32.v v16, (%0)" : : "r"(d2) : "memory");
+        VME_VTMV_V_T(16, vme_tss(3, VME_TSS_ROW, r)); asm volatile("vse32.v v16, (%0)" : : "r"(d2 + te) : "memory");
       }
     }
   }

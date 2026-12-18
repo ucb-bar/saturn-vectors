@@ -105,23 +105,27 @@ static void vme_gemm_2x2_bias(uint32_t* c, const uint8_t* at, const uint8_t* b,
         VME_MM_S_S(2, 8, 16); VME_MM_S_S(3, 8, 24);
       }
       vme_vsettnt_e32w1(te);
-      for (size_t r = 0; r < te; r++) {
-        for (size_t t = 0; t < 4; t += 2) {
-          size_t col0a = n0 + (t & 1) * te;
-          uint32_t* dsta = c + (m0 + (t >> 1) * te + r) * N + col0a;
-          size_t t2 = t + 1;
-          size_t col0b = n0 + (t2 & 1) * te;
-          uint32_t* dstb = c + (m0 + (t2 >> 1) * te + r) * N + col0b;
-
-          VME_VTMV_V_T(16, vme_tss(t, VME_TSS_ROW, r));
-          VME_VTMV_V_T(20, vme_tss(t2, VME_TSS_ROW, r));
-          asm volatile("vle32.v v24, (%0)" : : "r"(bias + col0a) : "memory");
-          asm volatile("vle32.v v28, (%0)" : : "r"(bias + col0b) : "memory");
-          asm volatile("vadd.vv v16, v16, v24");
-          asm volatile("vadd.vv v20, v20, v28");
-          asm volatile("vse32.v v16, (%0)" : : "r"(dsta) : "memory");
-          asm volatile("vse32.v v20, (%0)" : : "r"(dstb) : "memory");
-        }
+      // C row pointers bumped per row and the tile pairs unrolled: recomputing
+      // each tile row's address made this loop scalar-issue bound
+      uint32_t* d0 = c + m0 * N + n0;  // tiles 0, 1: C rows m0..
+      uint32_t* d2 = d0 + te * N;      // tiles 2, 3: C rows m0+te..
+      for (size_t r = 0; r < te; r++, d0 += N, d2 += N) {
+        VME_VTMV_V_T(16, vme_tss(0, VME_TSS_ROW, r));
+        VME_VTMV_V_T(20, vme_tss(1, VME_TSS_ROW, r));
+        asm volatile("vle32.v v24, (%0)" : : "r"(bias + n0) : "memory");
+        asm volatile("vle32.v v28, (%0)" : : "r"(bias + n0 + te) : "memory");
+        asm volatile("vadd.vv v16, v16, v24");
+        asm volatile("vadd.vv v20, v20, v28");
+        asm volatile("vse32.v v16, (%0)" : : "r"(d0) : "memory");
+        asm volatile("vse32.v v20, (%0)" : : "r"(d0 + te) : "memory");
+        VME_VTMV_V_T(16, vme_tss(2, VME_TSS_ROW, r));
+        VME_VTMV_V_T(20, vme_tss(3, VME_TSS_ROW, r));
+        asm volatile("vle32.v v24, (%0)" : : "r"(bias + n0) : "memory");
+        asm volatile("vle32.v v28, (%0)" : : "r"(bias + n0 + te) : "memory");
+        asm volatile("vadd.vv v16, v16, v24");
+        asm volatile("vadd.vv v20, v20, v28");
+        asm volatile("vse32.v v16, (%0)" : : "r"(d2) : "memory");
+        asm volatile("vse32.v v20, (%0)" : : "r"(d2 + te) : "memory");
       }
     }
   }
