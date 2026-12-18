@@ -251,6 +251,11 @@ object SF_VTMV_T_V extends VectorInstruction { val props = Seq(F6(OPMFunct6.comp
 // sf.vtzero.t mtd
 object SF_VTZERO_T extends VectorInstruction { val props = Seq(F6(OPMFunct6.wrxunary0), F3(VectorConsts.OPMVX), RS2(30.U(5.W)), RS1(0.U(5.W)),
   ReadsVS1.N, ReadsVS2.N, WritesVD.N, VMBitReadsVM.N, OPUKind(OPUKinds.ZERO.U)) }
+// vtscale rs1(TSS), vs2 (non-standard, MXFP8 block scaling): vtmv.t.v's encoding
+//   with funct6 011111. Loads OCP e8m0 scales from vs2 (e8) into the TSS tile's
+//   row (TSS[24] = 0, applied to A) or column (1, applied to B) scales.
+object SF_VTSCALE  extends VectorInstruction { val props = Seq(F6(BitPat("b011111")), F3(VectorConsts.OPMVX), SEW(0.U(2.W)),
+  ReadsVS1.N, ReadsVS2.Y, WritesVD.N, VMBitReadsVM.N, OPUKind(OPUKinds.SCALE.U)) }
 // sf.vtdiscard
 object SF_VTDISCARD extends VectorInstruction { val props = Seq(F6(OPMFunct6.wrxunary0), F3(VectorConsts.OPMVX), RS2(28.U(5.W)), RS1(0.U(5.W)),
   ReadsVS1.N, ReadsVS2.N, WritesVD.N, VMBitReadsVM.N, OPUKind(OPUKinds.DISCARD.U)) }

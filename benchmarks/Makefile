@@ -68,6 +68,8 @@ bmarks = \
 	vec-mx-unary \
 	vec-mx-matmul \
 	vme-directed \
+	vme-scale-directed \
+	vme-mxfp8-gemm \
 	vme-i8-gemm \
 	vme-fp8-gemm \
 	vme-fused-lm2-gemm-transpose \

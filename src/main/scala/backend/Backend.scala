@@ -282,10 +282,13 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     val (queued_mrf_writes, queued_mrf_reads) = vorissq.map { vorissq =>
       val vos_seq = xissParams.head.seqs.size // vos's bit of the int issue queue's seq mask
       val writes = vxissqs.head.io.peek.map { e =>
-        // sf.mm/sf.vtzero name the tile in rd[4:3], sf.vtmv.t.v in TSS[30:29]
-        val mvin = new VectorDecoder(e.bits, vos.opu_insns, Seq(OPUKind)).uint(OPUKind) === OPUKinds.MV_T_V.U
+        // sf.mm/sf.vtzero name the tile in rd[4:3], sf.vtmv.t.v in TSS[30:29];
+        // vtscale doesn't write the MRF
+        val kind = new VectorDecoder(e.bits, vos.opu_insns, Seq(OPUKind)).uint(OPUKind)
+        val mvin = kind === OPUKinds.MV_T_V.U
+        val scale = kind === OPUKinds.SCALE.U
         val tile = Mux(mvin, e.bits.rs1_data(30, 29), e.bits.rd(4, 3))
-        Mux(e.valid && e.bits.seq(vos_seq) && vatOlder(e.bits.vat, vors.io.vat), tileOH(tile), 0.U)
+        Mux(e.valid && !scale && e.bits.seq(vos_seq) && vatOlder(e.bits.vat, vors.io.vat), tileOH(tile), 0.U)
       }.foldLeft(0.U)(_|_)
       val reads = vorissq.io.peek.map { e =>
         Mux(e.valid && vatOlder(e.bits.vat, vos.io.vat), tileOH(e.bits.rs1_data(30, 29)), 0.U)
@@ -443,6 +446,51 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
             vopu_ctrl_reg.in_t(i)(j) := elems_t(i + j * vopu.xDim)
           }
         }
+      }
+    }
+
+    // MXFP8 block scales (useOpuScale): per tile, an e8m0 scale per row (A)
+    // and per column (B), 1.0 (127) out of reset and after sf.vtzero. vtscale
+    // writes them and an opacc reads its sub-tile's as it issues, both in
+    // program order here.
+    if (useOpuScale) {
+      val ctrl = vos.get.io.iss.bits
+      val S = vopu.subTileEdge
+      val R = vLen / dLen
+      val row_sc = RegInit(VecInit.fill(opuParams.nMrfRegs, opuTE)(OPUScale.one.U(8.W)))
+      val col_sc = RegInit(VecInit.fill(opuParams.nMrfRegs, opuTE)(OPUScale.one.U(8.W)))
+
+      // the sub-tile an opacc accumulates into: mrf_idx = {tile, row sub-tile, column sub-tile}
+      val idx = ctrl.mrf_idx(0)
+      val sc_tile = vopu.mrfBank(idx)
+      val (rsub, csub) = if (R > 1) {
+        val e = vopu.mrfEntry(idx)
+        (e >> log2Ceil(R), e(log2Ceil(R)-1, 0))
+      } else (0.U, 0.U)
+      // a sub-tile's S scales: tile row (column) rsub*S + i + j*yDim feeds cell row i of cluster row j
+      def subScales(sc: Vec[UInt], sub: UInt): Vec[UInt] =
+        VecInit(sc.grouped(S).map(g => VecInit(g)).toSeq)(sub)
+      val sub_l = subScales(row_sc(sc_tile), rsub)
+      val sub_t = subScales(col_sc(sc_tile), csub)
+      for (i <- 0 until vopu.yDim; j <- 0 until vopu.clusterYdim) {
+        vopu_ctrl_reg.sc_l.get(i)(j) := sub_l(i + j * vopu.yDim)
+      }
+      for (i <- 0 until vopu.xDim; j <- 0 until vopu.clusterXdim) {
+        vopu_ctrl_reg.sc_t.get(i)(j) := sub_t(i + j * vopu.xDim)
+      }
+
+      // vtscale: element group scale_eg of vs2 holds scales scale_eg*S until (scale_eg+1)*S
+      val wdata = vrf.io.vxs(flat_vxs.size).rvs2.resp.asTypeOf(Vec(S, UInt(8.W)))
+      when (vos.get.io.iss.valid && ctrl.scale_wen.get) {
+        for (e <- 0 until opuTE) {
+          val hit = ctrl.scale_en.get(e % S) && ctrl.scale_eg.get === (e / S).U
+          when (hit && !ctrl.scale_col.get) { row_sc(ctrl.scale_tile.get)(e) := wdata(e % S) }
+          when (hit &&  ctrl.scale_col.get) { col_sc(ctrl.scale_tile.get)(e) := wdata(e % S) }
+        }
+      }
+      when (vos.get.io.iss.valid && ctrl.scale_reset.get) {
+        row_sc(ctrl.scale_tile.get).foreach(_ := OPUScale.one.U)
+        col_sc(ctrl.scale_tile.get).foreach(_ := OPUScale.one.U)
       }
     }
 

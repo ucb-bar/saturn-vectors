@@ -30,6 +30,8 @@ object VMEVectorParams {
     vsiqEntries = 16, vdqEntries = 8, vxissqEntries = 8, vsissqEntries = 8)
   def opu = best(opuBase)
   def opuMx = best(opuMxBase)
+  // ... with vtscale and MXFP8 (e8m0) block-scaled FP8 opaccs
+  def opuMxScale = opuMx.copy(useOpuScale = true)
 
   // Variants measured against the defaults (relative to the base parameters)
   // ... with the store link on the tile's own second master port, all the way to
@@ -85,6 +87,8 @@ class VMEV512D128ShuttleConfig extends Config(new WithVMETile ++ new WithVMEShut
 class VMEV1024D256ShuttleConfig extends Config(new WithVMETile ++ new WithVMEShuttle(1024, 256, VMEVectorParams.opu))
 
 class VMEV128D64MxShuttleConfig  extends Config(new WithVMETile ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMx))
+// ... with vtscale (MXFP8 block scaling; spike: --isa=..._xvtscale)
+class VMEV128D64MxScaleShuttleConfig extends Config(new WithVMETile ++ new WithVMEShuttle(128, 64, VMEVectorParams.opuMxScale))
 // ... checked instruction by instruction against spike (testchipip cospike; run
 // with a spike that has Zvt, e.g. built against it via RISCV=<spike-zvt install>)
 class VMEV128D64MxCosimShuttleConfig extends Config(

@@ -72,6 +72,11 @@ class OuterProductSequencerIO(implicit p: Parameters) extends SequencerIO(new Ou
   *  sf.vtmv.t.v rs1=TSS, vs2  /  sf.vtmv.v.t vd, rs1=TSS               (vtype e32, w1)
   *     TSS[30:29] = tile, TSS[24] = pattern (0 row, 1 column), TSS[23:0] = index.
   *  sf.vtdiscard                                                       (no-op)
+  *  vtscale rs1=TSS, vs2                                  (vtype e8, w4; useOpuScale)
+  *     e8m0 block scales for TSS[30:29]'s rows (TSS[24] = 0, tm of them, applied
+  *     to A) or columns (1, tn, applied to B). They live in Backend, not the MRF:
+  *     an opacc takes its scales when it issues, so vtscale doesn't wait for
+  *     in-flight FP8 accumulations, and sf.vtzero resets its tile's scales to 1.0.
   *
   * This sequencer issues everything that writes the MRF. Readouts (sf.vtmv.v.t)
   * issue from OuterProductReadoutSequencer, independently: the MRF is banked by
@@ -97,6 +102,7 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   val mm_fp8  = Reg(Bool())
   val zero    = Reg(Bool())
   val mvin    = Reg(Bool())
+  val scale   = Reg(Bool())   // vtscale
   val nop     = Reg(Bool())   // sf.vtdiscard, or zero-sized operation
   val col     = Reg(Bool())   // move uses the column pattern
   val tile    = Reg(UInt(log2Ceil(opuParams.nMrfRegs).W))
@@ -139,9 +145,13 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
     val d_mm    = kind === OPUKinds.MM_INT.U || kind === OPUKinds.MM_FP8.U
     val d_zero  = kind === OPUKinds.ZERO.U
     val d_mvin  = kind === OPUKinds.MV_T_V.U
+    val d_scale = (if (useOpuScale) kind === OPUKinds.SCALE.U else false.B)
+    val d_col   = tss(24)
+    val d_scale_len = Mux(d_col, tn, tm) // a scale per tile row, or per tile column
     val d_empty = Mux(d_mm, tm === 0.U || tn === 0.U || tk === 0.U,
                   Mux(d_zero, tm === 0.U || tn === 0.U,
-                  Mux(d_mvin, tn === 0.U, true.B)))
+                  Mux(d_mvin, tn === 0.U,
+                  Mux(d_scale, d_scale_len === 0.U, true.B))))
 
     valid := true.B
     inst := dis_inst
@@ -149,10 +159,11 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
     mm_fp8 := kind === OPUKinds.MM_FP8.U
     zero := d_zero
     mvin := d_mvin
+    scale := d_scale
     nop := d_empty
-    col := d_mvin && tss(24)
-    // sf.mm / sf.vtzero name the tile in rd[4:3]; moves take it from TSS[30:29]
-    tile := Mux(d_mvin, tss(30, 29), dis_inst.rd(4, 3))
+    col := (d_mvin || d_scale) && d_col
+    // sf.mm / sf.vtzero name the tile in rd[4:3]; moves and vtscale take it from TSS[30:29]
+    tile := Mux(d_mvin || d_scale, tss(30, 29), dis_inst.rd(4, 3))
     tss_idx := tss(tssIdxBits-1, 0)
     // sf.mm.<a>.<b> (real Zvt): rd[0] describes vs2 (A) -- there is only one
     // funct6 now, A's sign/format is the tile-dest bit, not funct6. B (vs1)
@@ -167,12 +178,15 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
     col_idx := 0.U
     k_last := (tk - 1.U)(1, 0)
     row_last := ((tm - 1.U) >> log2Ceil(S))
-    col_last := Mux(d_mvin, (tn - 1.U) >> log2Ceil(xDim), (tn - 1.U) >> log2Ceil(S))
+    col_last := Mux(d_mvin, (tn - 1.U) >> log2Ceil(xDim),
+                Mux(d_scale, (d_scale_len - 1.U) >> log2Ceil(S), // S e8 scales per element group
+                (tn - 1.U) >> log2Ceil(S)))
 
     val vs2_arch_mask = get_arch_mask(dis_inst.rs2, dis_inst.emul)
     rvs1_mask := Mux(d_mm && !d_empty, mmRowsMask(dis_inst.rs1, tk), 0.U)
     rvs2_mask := Mux(d_empty, 0.U, Mux(d_mm, mmRowsMask(dis_inst.rs2, tk),
-                 Mux(d_mvin, FillInterleaved(egsPerVReg, vs2_arch_mask), 0.U)))
+                 Mux(d_mvin, FillInterleaved(egsPerVReg, vs2_arch_mask),
+                 Mux(d_scale, FillInterleaved(egsPerVReg, UIntToOH(dis_inst.rs2, 32)), 0.U))))
     head := true.B
   } .elsewhen (io.iss.fire) {
     valid := !tail
@@ -180,7 +194,7 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   }
 
   val renv1 = mm && !nop
-  val renv2 = (mm || mvin) && !nop
+  val renv2 = (mm || mvin || scale) && !nop
 
   // element groups read this cycle
   val mm_vs2 = (inst.rs2 +& (k_idx << 1))(4,0)
@@ -203,14 +217,15 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   io.seq_hazard.bits.rintent := hazardMultiply(rvs1_mask | rvs2_mask)
   io.seq_hazard.bits.wintent := 0.U
   io.seq_hazard.bits.vat := inst.vat
-  io.mrf_wintent := Mux(valid && !nop, UIntToOH(tile, opuParams.nMrfRegs), 0.U)
+  // (vtscale doesn't touch the MRF)
+  io.mrf_wintent := Mux(valid && !nop && !scale, UIntToOH(tile, opuParams.nMrfRegs), 0.U)
 
   val vs1_read_oh = Mux(renv1   , UIntToOH(io.rvs1.bits.eg), 0.U)
   val vs2_read_oh = Mux(renv2   , UIntToOH(io.rvs2.bits.eg), 0.U)
 
   val raw_hazard = ((vs1_read_oh | vs2_read_oh) & io.older_writes) =/= 0.U
   // an older readout of this tile has to finish reading it before it is overwritten
-  val mrf_war_hazard = !nop && (io.older_mrf_reads & UIntToOH(tile, opuParams.nMrfRegs)) =/= 0.U
+  val mrf_war_hazard = !nop && !scale && (io.older_mrf_reads & UIntToOH(tile, opuParams.nMrfRegs)) =/= 0.U
 
   // ----------------------------------------------------------------------
   // Tile-state hazards from the pipelined FP8 FMA. A result issued at cycle t
@@ -218,9 +233,10 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   val mm_entry = Cat(tile, subBits(row_idx), subBits(col_idx))
   val fp8_hist_valid = RegInit(0.U(fp8MaccLatency.W))
   val fp8_hist_entry = Reg(Vec(fp8MaccLatency, UInt(mm_entry.getWidth.W)))
+  // (in-flight accumulations already hold their scales, so vtscale goes ahead)
   val fp8_conflict = Mux(mm && mm_fp8 && !nop,
     (0 until fp8MaccLatency).map(i => fp8_hist_valid(i) && fp8_hist_entry(i) === mm_entry).reduce(_||_),
-    fp8_hist_valid =/= 0.U)
+    !scale && fp8_hist_valid =/= 0.U)
   // readouts of a tile also wait for its in-flight FP8 accumulations
   io.mrf_inflight := (0 until fp8MaccLatency).map { i =>
     Mux(fp8_hist_valid(i), UIntToOH(mrfBank(fp8_hist_entry(i)), opuParams.nMrfRegs), 0.U)
@@ -237,6 +253,8 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   io.iss.valid := iss_valid
   io.iss.bits.in_l := DontCare // set in Backend
   io.iss.bits.in_t := DontCare
+  io.iss.bits.sc_l.foreach(_ := DontCare) // set in Backend
+  io.iss.bits.sc_t.foreach(_ := DontCare)
 
   // ----------------------------------------------------------------------
   // Control signals
@@ -269,6 +287,17 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
     }
   }
   io.iss.bits.mv_en := moveEn(col_idx, tn)
+
+  if (useOpuScale) {
+    val scale_len = Mux(col, tn, tm)
+    io.iss.bits.scale_wen.get := fire && scale && !nop
+    // sf.vtzero resets its tile's scales, even with tm or tn 0 (as spike's does)
+    io.iss.bits.scale_reset.get := fire && zero
+    io.iss.bits.scale_col.get := col
+    io.iss.bits.scale_tile.get := tile
+    io.iss.bits.scale_eg.get := col_idx(io.iss.bits.scale_eg.get.getWidth-1, 0) // < R
+    io.iss.bits.scale_en.get := VecInit.tabulate(S)(b => ((col_idx << log2Ceil(S)) +& b.U) < scale_len)
+  }
 
   io.iss.bits.signed_l := signed_l
   io.iss.bits.signed_t := signed_t
@@ -315,7 +344,7 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
       rvs1_mask := rvs1_mask & ~done
       rvs2_mask := rvs2_mask & ~done
     }
-    when (mvin) {
+    when (mvin || scale) {
       rvs2_mask := rvs2_mask & ~UIntToOH(io.rvs2.bits.eg)
     }
   }
@@ -329,8 +358,8 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   val trace_cycle = RegInit(0.U(64.W))
   trace_cycle := trace_cycle + 1.U
   when (trace && valid) {
-    printf("OPS: c=%d vat=%d mm=%d zero=%d mvin=%d tile=%d k=%d r=%d col=%d fire=%d raw=%d mrf_war=%d fp8=%d rvs1_nr=%d rvs2_nr=%d\n",
-      trace_cycle, inst.vat, mm, zero, mvin, tile, k_idx, row_idx, col_idx, fire, raw_hazard, mrf_war_hazard, fp8_conflict,
+    printf("OPS: c=%d vat=%d mm=%d zero=%d mvin=%d scale=%d tile=%d k=%d r=%d col=%d fire=%d raw=%d mrf_war=%d fp8=%d rvs1_nr=%d rvs2_nr=%d\n",
+      trace_cycle, inst.vat, mm, zero, mvin, scale, tile, k_idx, row_idx, col_idx, fire, raw_hazard, mrf_war_hazard, fp8_conflict,
       renv1 && !io.rvs1.ready, renv2 && !io.rvs2.ready)
   }
 }

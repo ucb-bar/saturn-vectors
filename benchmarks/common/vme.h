@@ -163,5 +163,11 @@ static inline size_t vme_vsettk(size_t atk) {
 #define VME_VTMV_V_T(vd, tss) asm volatile(".insn r 0x57, 6, 0x21, " VME_V(vd) ", %0, x31" : : "r"(tss))
 // sf.vtmv.t.v rs1(TSS), vs2: vector group -> tile row/column
 #define VME_VTMV_T_V(tss, vs2) asm volatile(".insn r 0x57, 6, 0x2f, x0, %0, " VME_V(vs2) : : "r"(tss))
+// vtscale rs1(TSS), vs2 (non-standard, MXFP8 block scaling; spike: xvtscale):
+// vtmv.t.v's encoding with funct6 011111. Loads OCP e8m0 scales (SEW=8, e8w4
+// config) into the TSS tile's row scales (pattern 0, tm elements, applied to
+// A) or column scales (pattern 1, tn elements, applied to B). vtzero resets a
+// tile's scales to 127 (1.0).
+#define VME_VTSCALE(tss, vs2) asm volatile(".insn r 0x57, 6, 0x3f, x0, %0, " VME_V(vs2) : : "r"(tss))
 
 #endif // VME_H

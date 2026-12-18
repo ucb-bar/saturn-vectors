@@ -115,4 +115,5 @@ object OPUKinds {
   val MV_T_V  = 4 // sf.vtmv.t.v
   val ZERO    = 5 // sf.vtzero.t
   val DISCARD = 6 // sf.vtdiscard
+  val SCALE   = 7 // vtscale (MXFP8 e8m0 block scales; non-standard)
 }

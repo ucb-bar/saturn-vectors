@@ -494,6 +494,11 @@ case class VectorParams(
   // the OPU's horizontal pipe (in_pipe_h/out_pipe_h) that this needs
   useOpuColReadout: Boolean = false,
 
+  // vtscale (non-standard) and OCP MXFP8 block scaling in the OPU: per-tile
+  // e8m0 row (A) and column (B) scales applied to every FP8 opacc, rounded
+  // once per k-step into FP32. Needs useMxOPU.
+  useOpuScale: Boolean = false,
+
   // OPU array pipelining: N register stages cut each side of the cluster array
   // into N+1 sections, broadcast within a section and a cycle apart between
   // adjacent ones. 0 is the broadcast array; dLen/32 - 1 puts a stage between
@@ -549,7 +554,8 @@ case class VectorParams(
     saturn.insns.SF_VTMV_V_T,
     saturn.insns.SF_VTMV_T_V,
     saturn.insns.SF_VTZERO_T,
-    saturn.insns.SF_VTDISCARD)
+    saturn.insns.SF_VTDISCARD) ++
+    (if (useOpuScale) Seq(saturn.insns.SF_VTSCALE) else Nil) // MXFP8 block scales (FP8 path only)
   // Matrix configurations accepted by vsetvl when vtwiden != 0: (SEW, TWIDEN)
   def opuMatrixTypes: Seq[(Int, Int)] = if (useOpu) Seq((8, 4), (32, 1)) else Nil
   // Tile edge for TEW=32 tiles: one tile row of 8-bit operands fills a vector register
@@ -567,12 +573,14 @@ case class VectorParams(
   def vExts: Seq[String] = (
     (if (useMxConversion) Seq("zvfofp8min", "zfbfmin", "zvfbfmin", "zvfbfa") else Seq[String]()) ++
     (if (useOpu) Seq("xsfmmbase", "xsfmm32a8i") else Seq[String]()) ++
-    (if (useOpu && useMxOPU) Seq("xsfmm32a8f") else Seq[String]())
+    (if (useOpu && useMxOPU) Seq("xsfmm32a8f") else Seq[String]()) ++
+    (if (useOpuScale) Seq("xvtscale") else Seq[String]())
   ).distinct
 
   require(dLen >= 64, "dLen must be >= 64")
   require((dLen & (dLen - 1)) == 0, "dLen must be power of 2")
   require(!tlStoreTilePort || tlSplitPorts, "tlStoreTilePort needs tlSplitPorts")
+  require(!useOpuScale || (useOpu && useMxOPU), "useOpuScale needs the Mx OPU (useMxOPU)")
   require(mLen >= 64 && mLen <= 512, "mLen must be >= 64 and <= 512")
   require((mLen & (mLen - 1)) == 0, "mLen must be power of 2")
 }
@@ -594,6 +602,7 @@ trait HasVectorParams extends HasVectorConsts { this: HasCoreParameters =>
   def useOpu = vParams.useOpu
   def useMxOPU = vParams.useMxOPU
   def useOpuColReadout = vParams.useOpuColReadout
+  def useOpuScale = vParams.useOpuScale
 
   def opuParams = OPUParameters()
   def opuTE = vParams.opuTE(vLen)

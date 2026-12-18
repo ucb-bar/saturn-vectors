@@ -52,7 +52,8 @@ class EarlyVectorDecode(supported_ex_insns: Seq[VectorInstruction])(implicit p: 
     OPUKinds.MV_V_T.U  -> (vtwiden === 1.U && io.vconfig.vtype.vsew === 2.U),
     OPUKinds.MV_T_V.U  -> (vtwiden === 1.U && io.vconfig.vtype.vsew === 2.U),
     OPUKinds.ZERO.U    -> (vtwiden =/= 0.U),
-    OPUKinds.DISCARD.U -> true.B
+    OPUKinds.DISCARD.U -> true.B,
+    OPUKinds.SCALE.U   -> (vtwiden === 3.U && io.vconfig.vtype.vsew === 0.U)
   ))
 
   io.vector := v_load || v_store || v_arith_maybe
