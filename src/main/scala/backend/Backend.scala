@@ -288,7 +288,10 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
         val mvin = kind === OPUKinds.MV_T_V.U
         val scale = kind === OPUKinds.SCALE.U
         val tile = Mux(mvin, e.bits.rs1_data(30, 29), e.bits.rd(4, 3))
-        Mux(e.valid && !scale && e.bits.seq(vos_seq) && vatOlder(e.bits.vat, vors.io.vat), tileOH(tile), 0.U)
+        // a vtadd (mts in vs2[4:3]) also reads its source tile's bank
+        val tadd = (if (useOpuTileAdd) kind === OPUKinds.TADD.U else false.B)
+        val tiles = tileOH(tile) | Mux(tadd, tileOH(e.bits.rs2(4, 3)), 0.U)
+        Mux(e.valid && !scale && e.bits.seq(vos_seq) && vatOlder(e.bits.vat, vors.io.vat), tiles, 0.U)
       }.foldLeft(0.U)(_|_)
       val reads = vorissq.io.peek.map { e =>
         Mux(e.valid && vatOlder(e.bits.vat, vos.io.vat), tileOH(e.bits.rs1_data(30, 29)), 0.U)
@@ -470,6 +473,16 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
       // a sub-tile's S scales: tile row (column) rsub*S + i + j*yDim feeds cell row i of cluster row j
       def subScales(sc: Vec[UInt], sub: UInt): Vec[UInt] =
         VecInit(sc.grouped(S).map(g => VecInit(g)).toSeq)(sub)
+      // FP32 row scales (useOpuTileAdd): vtadd's multiplier, 1.0 out of reset and
+      // after sf.vtzero, written by vtscale under vtype e32
+      val row_scf = if (useOpuTileAdd) Some(RegInit(VecInit.fill(opuParams.nMrfRegs, opuTE)("h3f800000".U(32.W))))
+                    else None
+      row_scf.foreach { rf =>
+        val sub_f = subScales(rf(sc_tile), rsub)
+        for (i <- 0 until vopu.yDim; j <- 0 until vopu.clusterYdim) {
+          vopu_ctrl_reg.tsc_l.get(i)(j) := sub_f(i + j * vopu.yDim)
+        }
+      }
       val sub_l = subScales(row_sc(sc_tile), rsub)
       val sub_t = subScales(col_sc(sc_tile), csub)
       for (i <- 0 until vopu.yDim; j <- 0 until vopu.clusterYdim) {
@@ -481,7 +494,22 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
 
       // vtscale: element group scale_eg of vs2 holds scales scale_eg*S until (scale_eg+1)*S
       val wdata = vrf.io.vxs(flat_vxs.size).rvs2.resp.asTypeOf(Vec(S, UInt(8.W)))
-      when (vos.get.io.iss.valid && ctrl.scale_wen.get) {
+      val f32 = ctrl.scale_f32.getOrElse(false.B)
+      // ... or, FP32: element group scale_eg holds row scales scale_eg*S/4 until (scale_eg+1)*S/4
+      row_scf.foreach { rf =>
+        val wdata32 = vrf.io.vxs(flat_vxs.size).rvs2.resp.asTypeOf(Vec(S / 4, UInt(32.W)))
+        when (vos.get.io.iss.valid && ctrl.scale_wen.get && f32 && !ctrl.scale_col.get) {
+          for (e <- 0 until opuTE) {
+            when (ctrl.scale_en.get(e % (S / 4)) && ctrl.scale_eg.get === (e / (S / 4)).U) {
+              rf(ctrl.scale_tile.get)(e) := wdata32(e % (S / 4))
+            }
+          }
+        }
+        when (vos.get.io.iss.valid && ctrl.scale_reset.get) {
+          rf(ctrl.scale_tile.get).foreach(_ := "h3f800000".U)
+        }
+      }
+      when (vos.get.io.iss.valid && ctrl.scale_wen.get && !f32) {
         for (e <- 0 until opuTE) {
           val hit = ctrl.scale_en.get(e % S) && ctrl.scale_eg.get === (e / S).U
           when (hit && !ctrl.scale_col.get) { row_sc(ctrl.scale_tile.get)(e) := wdata(e % S) }

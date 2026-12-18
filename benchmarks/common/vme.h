@@ -169,5 +169,9 @@ static inline size_t vme_vsettk(size_t atk) {
 // A) or column scales (pattern 1, tn elements, applied to B). vtzero resets a
 // tile's scales to 127 (1.0).
 #define VME_VTSCALE(tss, vs2) asm volatile(".insn r 0x57, 6, 0x3f, x0, %0, " VME_V(vs2) : : "r"(tss))
+// vtadd mtd, mts (non-standard; spike: xvtadd): OPFVV funct6 011110, mtd in rd,
+// mts in vs2. mtd += mts * 2^(rs-127) * 2^(cs-127) over tm x tn, rs/cs = mtd's
+// row/column scales (vtscale; 1.0 after vtzero), rounded once into FP32 (frm).
+#define VME_VTADD(td, ts) asm volatile(".insn r 0x57, 1, 0x3d, " VME_MT(td) ", x0, " VME_MT(ts))
 
 #endif // VME_H

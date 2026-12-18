@@ -53,7 +53,9 @@ class EarlyVectorDecode(supported_ex_insns: Seq[VectorInstruction])(implicit p: 
     OPUKinds.MV_T_V.U  -> (vtwiden === 1.U && io.vconfig.vtype.vsew === 2.U),
     OPUKinds.ZERO.U    -> (vtwiden =/= 0.U),
     OPUKinds.DISCARD.U -> true.B,
-    OPUKinds.SCALE.U   -> (vtwiden === 3.U && io.vconfig.vtype.vsew === 0.U)
+    OPUKinds.SCALE.U   -> ((vtwiden === 3.U && io.vconfig.vtype.vsew === 0.U) ||
+                           (supported_ex_insns.contains(saturn.insns.SF_VTSCALE_F32).B && vtwiden === 1.U && io.vconfig.vtype.vsew === 2.U)),
+    OPUKinds.TADD.U    -> (vtwiden =/= 0.U)
   ))
 
   io.vector := v_load || v_store || v_arith_maybe

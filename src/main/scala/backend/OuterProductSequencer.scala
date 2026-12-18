@@ -77,6 +77,16 @@ class OuterProductSequencerIO(implicit p: Parameters) extends SequencerIO(new Ou
   *     to A) or columns (1, tn, applied to B). They live in Backend, not the MRF:
   *     an opacc takes its scales when it issues, so vtscale doesn't wait for
   *     in-flight FP8 accumulations, and sf.vtzero resets its tile's scales to 1.0.
+  *  vtscale rs1=TSS, vs2                                 (vtype e32, w1; useOpuTileAdd)
+  *     FP32 row scales (tm of them, from the vs2 group) for TSS[30:29]'s rows: vtadd's
+  *     multiplier, 1.0 out of reset and after sf.vtzero. The column pattern is a no-op.
+  *  vtadd mtd, mts                                   (any matrix vtype; useOpuTileAdd)
+  *     mtd[tm,tn] += mts * f * 2^(rs-127) * 2^(cs-127), f = mtd's FP32 row scale and
+  *     rs/cs its e8m0 row/column scales,
+  *     rounded once into FP32 (frm; OPFVV). mtd in rd[4:3], mts in vs2[4:3]. Walks the tile
+  *     like sf.vtzero and runs through the FP8 FMA pipeline as an opacc of mtd that
+  *     also reads mts's bank at the same entry; younger readouts of mts wait for it,
+  *     so that bank's read port is free.
   *
   * This sequencer issues everything that writes the MRF. Readouts (sf.vtmv.v.t)
   * issue from OuterProductReadoutSequencer, independently: the MRF is banked by
@@ -103,6 +113,9 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   val zero    = Reg(Bool())
   val mvin    = Reg(Bool())
   val scale   = Reg(Bool())   // vtscale
+  val scale_f32 = Reg(Bool()) // ... of FP32 row scales (vtype e32)
+  val tadd    = Reg(Bool())   // vtadd
+  val tadd_src = Reg(UInt(log2Ceil(opuParams.nMrfRegs).W)) // vtadd's source tile
   val nop     = Reg(Bool())   // sf.vtdiscard, or zero-sized operation
   val col     = Reg(Bool())   // move uses the column pattern
   val tile    = Reg(UInt(log2Ceil(opuParams.nMrfRegs).W))
@@ -122,7 +135,7 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   val col_tail = col_idx === col_last
   val row_tail = row_idx === row_last
   val k_tail   = k_idx === k_last
-  val tail = nop || Mux(mm, col_tail && row_tail && k_tail, Mux(zero, col_tail && row_tail, col_tail))
+  val tail = nop || Mux(mm, col_tail && row_tail && k_tail, Mux(zero || tadd, col_tail && row_tail, col_tail))
 
   io.dis.ready := !valid || (tail && io.iss.fire) && !io.dis_stall
 
@@ -146,12 +159,14 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
     val d_zero  = kind === OPUKinds.ZERO.U
     val d_mvin  = kind === OPUKinds.MV_T_V.U
     val d_scale = (if (useOpuScale) kind === OPUKinds.SCALE.U else false.B)
+    val d_tadd  = (if (useOpuTileAdd) kind === OPUKinds.TADD.U else false.B)
     val d_col   = tss(24)
+    val d_scale_f32 = d_scale && (if (useOpuTileAdd) dis_inst.vconfig.vtype.vsew === 2.U else false.B)
     val d_scale_len = Mux(d_col, tn, tm) // a scale per tile row, or per tile column
     val d_empty = Mux(d_mm, tm === 0.U || tn === 0.U || tk === 0.U,
-                  Mux(d_zero, tm === 0.U || tn === 0.U,
+                  Mux(d_zero || d_tadd, tm === 0.U || tn === 0.U,
                   Mux(d_mvin, tn === 0.U,
-                  Mux(d_scale, d_scale_len === 0.U, true.B))))
+                  Mux(d_scale, d_scale_len === 0.U || (d_scale_f32 && d_col), true.B))))
 
     valid := true.B
     inst := dis_inst
@@ -160,9 +175,12 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
     zero := d_zero
     mvin := d_mvin
     scale := d_scale
+    scale_f32 := d_scale_f32
+    tadd := d_tadd
+    tadd_src := dis_inst.rs2(4, 3)
     nop := d_empty
     col := (d_mvin || d_scale) && d_col
-    // sf.mm / sf.vtzero name the tile in rd[4:3]; moves and vtscale take it from TSS[30:29]
+    // sf.mm / sf.vtzero / vtadd name the tile in rd[4:3]; moves and vtscale take it from TSS[30:29]
     tile := Mux(d_mvin || d_scale, tss(30, 29), dis_inst.rd(4, 3))
     tss_idx := tss(tssIdxBits-1, 0)
     // sf.mm.<a>.<b> (real Zvt): rd[0] describes vs2 (A) -- there is only one
@@ -179,14 +197,17 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
     k_last := (tk - 1.U)(1, 0)
     row_last := ((tm - 1.U) >> log2Ceil(S))
     col_last := Mux(d_mvin, (tn - 1.U) >> log2Ceil(xDim),
+                Mux(d_scale_f32, (d_scale_len - 1.U) >> log2Ceil(S / 4), // S/4 FP32 scales per element group
                 Mux(d_scale, (d_scale_len - 1.U) >> log2Ceil(S), // S e8 scales per element group
-                (tn - 1.U) >> log2Ceil(S)))
+                (tn - 1.U) >> log2Ceil(S))))
 
     val vs2_arch_mask = get_arch_mask(dis_inst.rs2, dis_inst.emul)
     rvs1_mask := Mux(d_mm && !d_empty, mmRowsMask(dis_inst.rs1, tk), 0.U)
     rvs2_mask := Mux(d_empty, 0.U, Mux(d_mm, mmRowsMask(dis_inst.rs2, tk),
                  Mux(d_mvin, FillInterleaved(egsPerVReg, vs2_arch_mask),
-                 Mux(d_scale, FillInterleaved(egsPerVReg, UIntToOH(dis_inst.rs2, 32)), 0.U))))
+                 // TE FP32 scales: 4 registers
+                 Mux(d_scale_f32, FillInterleaved(egsPerVReg, (0 until 4).map(i => UIntToOH((dis_inst.rs2 +& i.U)(4,0), 32)).reduce(_|_)),
+                 Mux(d_scale, FillInterleaved(egsPerVReg, UIntToOH(dis_inst.rs2, 32)), 0.U)))))
     head := true.B
   } .elsewhen (io.iss.fire) {
     valid := !tail
@@ -217,15 +238,18 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   io.seq_hazard.bits.rintent := hazardMultiply(rvs1_mask | rvs2_mask)
   io.seq_hazard.bits.wintent := 0.U
   io.seq_hazard.bits.vat := inst.vat
-  // (vtscale doesn't touch the MRF)
-  io.mrf_wintent := Mux(valid && !nop && !scale, UIntToOH(tile, opuParams.nMrfRegs), 0.U)
+  // (vtscale doesn't touch the MRF). A vtadd also claims its source tile, so a
+  // younger readout of it waits instead of taking the bank's read port.
+  val tiles_oh = UIntToOH(tile, opuParams.nMrfRegs) | Mux(tadd, UIntToOH(tadd_src, opuParams.nMrfRegs), 0.U)
+  io.mrf_wintent := Mux(valid && !nop && !scale, tiles_oh, 0.U)
 
   val vs1_read_oh = Mux(renv1   , UIntToOH(io.rvs1.bits.eg), 0.U)
   val vs2_read_oh = Mux(renv2   , UIntToOH(io.rvs2.bits.eg), 0.U)
 
   val raw_hazard = ((vs1_read_oh | vs2_read_oh) & io.older_writes) =/= 0.U
   // an older readout of this tile has to finish reading it before it is overwritten
-  val mrf_war_hazard = !nop && !scale && (io.older_mrf_reads & UIntToOH(tile, opuParams.nMrfRegs)) =/= 0.U
+  // (a vtadd's source tile too: its bank's read port)
+  val mrf_war_hazard = !nop && !scale && (io.older_mrf_reads & tiles_oh) =/= 0.U
 
   // ----------------------------------------------------------------------
   // Tile-state hazards from the pipelined FP8 FMA. A result issued at cycle t
@@ -233,10 +257,14 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   val mm_entry = Cat(tile, subBits(row_idx), subBits(col_idx))
   val fp8_hist_valid = RegInit(0.U(fp8MaccLatency.W))
   val fp8_hist_entry = Reg(Vec(fp8MaccLatency, UInt(mm_entry.getWidth.W)))
+  def fp8_inflight(entry: UInt): Bool =
+    (0 until fp8MaccLatency).map(i => fp8_hist_valid(i) && fp8_hist_entry(i) === entry).reduce(_||_)
+  // a vtadd reads the source's entry as it issues, and accumulates into the destination's
+  val tadd_entry = Cat(tadd_src, subBits(row_idx), subBits(col_idx))
   // (in-flight accumulations already hold their scales, so vtscale goes ahead)
-  val fp8_conflict = Mux(mm && mm_fp8 && !nop,
-    (0 until fp8MaccLatency).map(i => fp8_hist_valid(i) && fp8_hist_entry(i) === mm_entry).reduce(_||_),
-    !scale && fp8_hist_valid =/= 0.U)
+  val fp8_conflict = Mux(mm && mm_fp8 && !nop, fp8_inflight(mm_entry),
+    Mux(tadd && !nop, fp8_inflight(mm_entry) || fp8_inflight(tadd_entry),
+    !scale && fp8_hist_valid =/= 0.U))
   // readouts of a tile also wait for its in-flight FP8 accumulations
   io.mrf_inflight := (0 until fp8MaccLatency).map { i =>
     Mux(fp8_hist_valid(i), UIntToOH(mrfBank(fp8_hist_entry(i)), opuParams.nMrfRegs), 0.U)
@@ -255,6 +283,7 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   io.iss.bits.in_t := DontCare
   io.iss.bits.sc_l.foreach(_ := DontCare) // set in Backend
   io.iss.bits.sc_t.foreach(_ := DontCare)
+  io.iss.bits.tsc_l.foreach(_ := DontCare)
 
   // ----------------------------------------------------------------------
   // Control signals
@@ -262,15 +291,16 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   val do_mm = fire && mm && !nop
   val do_zero = fire && zero && !nop
   val do_mvin = fire && mvin && !nop
+  val do_tadd = fire && tadd && !nop
 
   val move_cluster = moveCluster(tss_idx, col)
   val (move_mrf_idx, move_row_cell, move_col_cell) = moveAddr(tile, tss_idx, col, col_idx)
-  val mrf_idx = Mux(mm || zero, mm_entry, move_mrf_idx)
+  val mrf_idx = Mux(mm || zero || tadd, mm_entry, move_mrf_idx)
 
   io.iss.bits.mrf_idx.foreach(_ := Mux(fire, mrf_idx, 0.U))
   io.iss.bits.row_idx.foreach(_ := Mux(fire, move_row_cell, 0.U))
   io.iss.bits.col_idx.foreach(_ := Mux(fire, move_col_cell, 0.U))
-  io.iss.bits.macc.foreach(_ := do_mm)
+  io.iss.bits.macc.foreach(_ := do_mm || do_tadd)
   io.iss.bits.zero.foreach(_ := do_zero)
 
   // tm/tn write enables for sf.mm and sf.vtzero
@@ -295,14 +325,19 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
     io.iss.bits.scale_reset.get := fire && zero
     io.iss.bits.scale_col.get := col
     io.iss.bits.scale_tile.get := tile
-    io.iss.bits.scale_eg.get := col_idx(io.iss.bits.scale_eg.get.getWidth-1, 0) // < R
-    io.iss.bits.scale_en.get := VecInit.tabulate(S)(b => ((col_idx << log2Ceil(S)) +& b.U) < scale_len)
+    io.iss.bits.scale_eg.get := col_idx(io.iss.bits.scale_eg.get.getWidth-1, 0) // < R (4R for FP32)
+    io.iss.bits.scale_en.get := VecInit.tabulate(S)(b => Mux(scale_f32,
+      (b < S / 4).B && ((col_idx << log2Ceil(S / 4)) +& b.U) < scale_len,
+      ((col_idx << log2Ceil(S)) +& b.U) < scale_len))
+    io.iss.bits.scale_f32.foreach(_ := scale_f32)
   }
 
   io.iss.bits.signed_l := signed_l
   io.iss.bits.signed_t := signed_t
+  io.iss.bits.tadd.foreach(_ := tadd)
+  io.iss.bits.tadd_src.foreach(_ := tadd_src)
   if (vParams.useMxOPU) {
-    io.iss.bits.fp8.get := mm_fp8
+    io.iss.bits.fp8.get := mm_fp8 || tadd
     io.iss.bits.e5m2_l.get := e5m2_l
     io.iss.bits.e5m2_t.get := e5m2_t
     io.iss.bits.rm.get := inst.rm
@@ -317,7 +352,7 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   }
 
   // FP8 in-flight history
-  fp8_hist_valid := (fp8_hist_valid << 1) | (do_mm && mm_fp8)
+  fp8_hist_valid := (fp8_hist_valid << 1) | (do_mm && mm_fp8) | do_tadd
   fp8_hist_entry(0) := mm_entry
   for (i <- 1 until fp8MaccLatency) { fp8_hist_entry(i) := fp8_hist_entry(i-1) }
 
@@ -328,7 +363,7 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   // instruction may be dispatched in the same cycle)
   when (fire && !tail) {
     col_idx := col_idx + 1.U
-    when (mm || zero) {
+    when (mm || zero || tadd) {
       when (col_tail) {
         col_idx := 0.U
         row_idx := row_idx + 1.U
@@ -358,8 +393,8 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
   val trace_cycle = RegInit(0.U(64.W))
   trace_cycle := trace_cycle + 1.U
   when (trace && valid) {
-    printf("OPS: c=%d vat=%d mm=%d zero=%d mvin=%d scale=%d tile=%d k=%d r=%d col=%d fire=%d raw=%d mrf_war=%d fp8=%d rvs1_nr=%d rvs2_nr=%d\n",
-      trace_cycle, inst.vat, mm, zero, mvin, scale, tile, k_idx, row_idx, col_idx, fire, raw_hazard, mrf_war_hazard, fp8_conflict,
+    printf("OPS: c=%d vat=%d mm=%d zero=%d mvin=%d scale=%d tadd=%d tile=%d k=%d r=%d col=%d fire=%d raw=%d mrf_war=%d fp8=%d rvs1_nr=%d rvs2_nr=%d\n",
+      trace_cycle, inst.vat, mm, zero, mvin, scale, tadd, tile, k_idx, row_idx, col_idx, fire, raw_hazard, mrf_war_hazard, fp8_conflict,
       renv1 && !io.rvs1.ready, renv2 && !io.rvs2.ready)
   }
 }

@@ -256,6 +256,17 @@ object SF_VTZERO_T extends VectorInstruction { val props = Seq(F6(OPMFunct6.wrxu
 //   row (TSS[24] = 0, applied to A) or column (1, applied to B) scales.
 object SF_VTSCALE  extends VectorInstruction { val props = Seq(F6(BitPat("b011111")), F3(VectorConsts.OPMVX), SEW(0.U(2.W)),
   ReadsVS1.N, ReadsVS2.Y, WritesVD.N, VMBitReadsVM.N, OPUKind(OPUKinds.SCALE.U)) }
+// ... under vtype e32 (w1; useOpuTileAdd): FP32 row scales from the vs2 group
+//   (TE elements) into the TSS tile's row (TSS[24] = 0) FP32 scales, vtadd's
+//   multiplier (1.0 out of reset and after sf.vtzero); the column pattern is reserved (no-op).
+object SF_VTSCALE_F32 extends VectorInstruction { val props = Seq(F6(BitPat("b011111")), F3(VectorConsts.OPMVX), SEW(2.U(2.W)),
+  ReadsVS1.N, ReadsVS2.Y, WritesVD.N, VMBitReadsVM.N, OPUKind(OPUKinds.SCALE.U)) }
+// vtadd mtd, mts (non-standard, block-scaled accumulation): OPFVV funct6 011110,
+//   mtd in rd[4:3], mts in vs2[4:3], vs1 = 0. mtd += mts * f * 2^(rs-127) * 2^(cs-127),
+//   f = mtd's FP32 row scale and rs/cs its e8m0 row and column scales (vtscale), rounded once into FP32 with frm (OPF*, so the frontend
+//   passes frm), over tm x tn. vs2 names a tile, not a vector register: ReadsVS2.N.
+object SF_VTADD    extends VectorInstruction { val props = Seq(F6(BitPat("b011110")), F3(VectorConsts.OPFVV), RS1(0.U(5.W)),
+  ReadsVS1.N, ReadsVS2.N, WritesVD.N, VMBitReadsVM.N, OPUKind(OPUKinds.TADD.U)) }
 // sf.vtdiscard
 object SF_VTDISCARD extends VectorInstruction { val props = Seq(F6(OPMFunct6.wrxunary0), F3(VectorConsts.OPMVX), RS2(28.U(5.W)), RS1(0.U(5.W)),
   ReadsVS1.N, ReadsVS2.N, WritesVD.N, VMBitReadsVM.N, OPUKind(OPUKinds.DISCARD.U)) }

@@ -152,7 +152,12 @@ class OuterProductCell(implicit p: Parameters) extends CoreModule()(p) with HasO
     val e5m2_t = if (useMxOPU) Some(Input(Bool())) else None  // B operand is E5M2 (else E4M3)
     val rm = if (useMxOPU) Some(Input(UInt(3.W))) else None   // frm for the FP32 accumulate
     val sc_l = if (useOpuScale) Some(Input(UInt(8.W))) else None // e8m0 scale of this row's A
+    val tsc_l = if (useOpuTileAdd) Some(Input(UInt(32.W))) else None // FP32 row scale: vtadd's multiplier
     val sc_t = if (useOpuScale) Some(Input(UInt(8.W))) else None // e8m0 scale of this column's B
+    // vtadd (with macc and fp8): accumulate tile tadd_src's entry at mrf_idx, scaled,
+    // instead of the operands' product
+    val tadd     = if (useOpuTileAdd) Some(Input(Bool())) else None
+    val tadd_src = if (useOpuTileAdd) Some(Input(UInt(log2Ceil(opuParams.nMrfRegs).W))) else None
     val mrf_idx = Input(UInt(cellRegIdxBits.W)) // µarch register accumulated, zeroed or moved into
     val macc = Input(Bool())     // qualified by tm/tn enables
     val zero = Input(Bool())     // qualified by tm/tn enables
@@ -165,12 +170,17 @@ class OuterProductCell(implicit p: Parameters) extends CoreModule()(p) with HasO
   // readout of one tile can share a cycle with an opacc into another (the
   // sequencers never put both on the same tile).
   val banks = Seq.fill(opuParams.nMrfRegs)(Reg(Vec(regsPerTileReg, UInt(opuParams.cWidth.W))))
-  // An accumulation claims its bank's read port; every other bank serves the readout
+  // An accumulation claims its bank's read port, and a vtadd its source tile's too,
+  // at the same entry; every other bank serves the readout (the sequencers never
+  // read out a vtadd's source tile while it runs)
+  val tadd = io.tadd.getOrElse(false.B)
+  val tadd_src = io.tadd_src.getOrElse(0.U)
   val bank_rdata = VecInit(banks.zipWithIndex.map { case (bank, b) =>
-    val acc_port = io.macc && mrfBank(io.mrf_idx) === b.U
+    val acc_port = io.macc && (mrfBank(io.mrf_idx) === b.U || (tadd && tadd_src === b.U))
     bank(Mux(acc_port, mrfEntry(io.mrf_idx), mrfEntry(io.out_idx)))
   })
   val acc = bank_rdata(mrfBank(io.mrf_idx))
+  val tadd_data = bank_rdata(tadd_src)
 
   val is_fp8 = io.fp8.getOrElse(false.B)
   val int_macc = io.macc && !is_fp8
@@ -211,12 +221,22 @@ class OuterProductCell(implicit p: Parameters) extends CoreModule()(p) with HasO
       // FP32. The operands widen into a 10-bit exponent, where an e8m0 scale is
       // only an exponent add and the scaled product (up to 2^+-284) is exact;
       // the FMA rounds straight to FP32 from there.
+      // vtadd: acc += (src * 2^(sa-127)) * (f * 2^(sb-127)), f the row's FP32
+      // scale (1.0 unless vtscale e32 set it), the same way: FP32 source and f
+      // widen exactly and their product is exact in the FMA, so the scaled add is
+      // rounded once too.
       val fma = Module(new OPUScaledFMAPipe(fp8MaccLatency, OPUScale.W.exp, OPUScale.W.sig, FType.S.exp, FType.S.sig))
       fma.io.validin := f8macc
       fma.io.roundingMode := io.rm.get
       fma.io.detectTininess := hardfloat.consts.tininess_afterRounding
-      fma.io.a := OPUScale.scale(widen(f8a, MXFType.E5M3, OPUScale.W, f8macc), f8Operand(io.sc_l.get))
-      fma.io.b := OPUScale.scale(widen(f8b, MXFType.E5M3, OPUScale.W, f8macc), f8Operand(io.sc_t.get))
+      val a_w = widen(f8a, MXFType.E5M3, OPUScale.W, f8macc)
+      val b_w = widen(f8b, MXFType.E5M3, OPUScale.W, f8macc)
+      val (tadd_a, tadd_b) = if (useOpuTileAdd) {
+        (Mux(tadd, widen(FType.S.recode(f8Operand(tadd_data)), FType.S, OPUScale.W, f8macc && tadd), a_w),
+         Mux(tadd, widen(FType.S.recode(f8Operand(io.tsc_l.get)), FType.S, OPUScale.W, f8macc && tadd), b_w))
+      } else (a_w, b_w)
+      fma.io.a := OPUScale.scale(tadd_a, f8Operand(io.sc_l.get))
+      fma.io.b := OPUScale.scale(tadd_b, f8Operand(io.sc_t.get))
       fma.io.c := widen(FType.S.recode(f8Operand(acc)), FType.S, OPUScale.W, f8macc)
       sum_fp8 := FType.S.ieee(fma.io.out)
       fp8_macc_complete := fma.io.validout
@@ -300,7 +320,10 @@ class OuterProductCluster(implicit p : Parameters) extends CoreModule()(p) with 
     val e5m2_t = if (useMxOPU) Some(Input(Bool())) else None
     val rm     = if (useMxOPU) Some(Input(UInt(3.W))) else None
     val sc_l   = if (useOpuScale) Some(Input(Vec(clusterYdim, UInt(8.W)))) else None // per cell row
+    val tsc_l  = if (useOpuTileAdd) Some(Input(Vec(clusterYdim, UInt(32.W)))) else None
     val sc_t   = if (useOpuScale) Some(Input(Vec(clusterXdim, UInt(8.W)))) else None // per cell column
+    val tadd     = if (useOpuTileAdd) Some(Input(Bool())) else None
+    val tadd_src = if (useOpuTileAdd) Some(Input(UInt(log2Ceil(opuParams.nMrfRegs).W))) else None
   })
 
   // cells(i)(j): i = cell row, j = cell column
@@ -326,7 +349,12 @@ class OuterProductCluster(implicit p : Parameters) extends CoreModule()(p) with 
       }
       if (useOpuScale) {
         cell.io.sc_l.get := io.sc_l.get(i)
+        cell.io.tsc_l.foreach(_ := io.tsc_l.get(i))
         cell.io.sc_t.get := io.sc_t.get(j)
+      }
+      if (useOpuTileAdd) {
+        cell.io.tadd.get := io.tadd.get
+        cell.io.tadd_src.get := io.tadd_src.get
       }
       val en = io.row_en(i) && io.col_en(j)
       cell.io.macc := io.macc && en
@@ -366,6 +394,7 @@ class OuterProductControl(implicit p: Parameters) extends CoreBundle()(p) with H
   // e8m0 block scales of the opacc's rows (A) and columns (B), laid out as in_l / in_t
   // (set in Backend from its scale registers)
   val sc_l      = if (useOpuScale) Some(Vec(yDim, Vec(clusterYdim, UInt(8.W)))) else None
+  val tsc_l     = if (useOpuTileAdd) Some(Vec(yDim, Vec(clusterYdim, UInt(32.W)))) else None // FP32 row scales (vtadd)
   val sc_t      = if (useOpuScale) Some(Vec(xDim, Vec(clusterXdim, UInt(8.W)))) else None
   // vtscale: write the scales at element group scale_eg (rvs2's S bytes, enabled by
   // scale_en) into tile scale_tile's row (scale_col = 0) or column scales; vtzero
@@ -375,7 +404,8 @@ class OuterProductControl(implicit p: Parameters) extends CoreBundle()(p) with H
   val scale_reset = if (useOpuScale) Some(Bool()) else None
   val scale_col   = if (useOpuScale) Some(Bool()) else None
   val scale_tile  = if (useOpuScale) Some(UInt(log2Ceil(opuParams.nMrfRegs).W)) else None
-  val scale_eg    = if (useOpuScale) Some(UInt((log2Ceil(vLen / dLen) max 1).W)) else None
+  val scale_eg    = if (useOpuScale) Some(UInt((log2Ceil(4 * vLen / dLen) max 1).W)) else None
+  val scale_f32   = if (useOpuTileAdd) Some(Bool()) else None // FP32 row scales, S/4 per element group
   val scale_en    = if (useOpuScale) Some(Vec(subTileEdge, Bool())) else None
 
   // same values broadcast horizontally (one per cluster row)
@@ -401,6 +431,9 @@ class OuterProductControl(implicit p: Parameters) extends CoreBundle()(p) with H
   val e5m2_l     = if (useMxOPU) Some(Bool()) else None
   val e5m2_t     = if (useMxOPU) Some(Bool()) else None
   val rm         = if (useMxOPU) Some(UInt(3.W)) else None
+  // vtadd (with macc and fp8): accumulate tile tadd_src, scaled, into mrf_idx's tile
+  val tadd       = if (useOpuTileAdd) Some(Bool()) else None
+  val tadd_src   = if (useOpuTileAdd) Some(UInt(log2Ceil(opuParams.nMrfRegs).W)) else None
 }
 
 // tile readout (sf.vtmv.v.t), issued by OuterProductReadoutSequencer
@@ -447,6 +480,9 @@ class OuterProductRowControl(implicit p: Parameters) extends CoreBundle()(p) wit
   val e5m2_t      = if (useMxOPU) Some(Bool()) else None
   val rm          = if (useMxOPU) Some(UInt(3.W)) else None
   val sc_l        = if (useOpuScale) Some(Vec(clusterYdim, UInt(8.W))) else None
+  val tsc_l       = if (useOpuTileAdd) Some(Vec(clusterYdim, UInt(32.W))) else None
+  val tadd        = if (useOpuTileAdd) Some(Bool()) else None
+  val tadd_src    = if (useOpuTileAdd) Some(UInt(log2Ceil(opuParams.nMrfRegs).W)) else None
 }
 
 // What one cluster column takes -- its column operands and enables and column
@@ -518,7 +554,12 @@ class OuterProductSection(implicit p: Parameters) extends CoreModule()(p) with H
     }
     if (useOpuScale) {
       cluster.io.sc_l.get := row.sc_l.get
+      cluster.io.tsc_l.foreach(_ := row.tsc_l.get)
       cluster.io.sc_t.get := col.sc_t.get
+    }
+    if (useOpuTileAdd) {
+      cluster.io.tadd.get := row.tadd.get
+      cluster.io.tadd_src.get := row.tadd_src.get
     }
   }
   for (j <- 0 until sd) {
@@ -654,7 +695,12 @@ class OuterProductUnit(implicit p: Parameters) extends CoreModule()(p) with HasO
         }
         if (useOpuScale) {
           cluster.io.sc_l.get := rowOp(i, j).sc_l.get(i)
+          cluster.io.tsc_l.foreach(_ := rowOp(i, j).tsc_l.get(i))
           cluster.io.sc_t.get := colOp(i, j).sc_t.get(j)
+        }
+        if (useOpuTileAdd) {
+          cluster.io.tadd.get     := rowOp(i, j).tadd.get
+          cluster.io.tadd_src.get := rowOp(i, j).tadd_src.get
         }
       }
     }
@@ -717,6 +763,9 @@ class OuterProductUnit(implicit p: Parameters) extends CoreModule()(p) with HasO
         c.rm.get := io.op.rm.get
       }
       c.sc_l.foreach(_ := io.op.sc_l.get(i))
+      c.tsc_l.foreach(_ := io.op.tsc_l.get(i))
+      c.tadd.foreach(_ := io.op.tadd.get)
+      c.tadd_src.foreach(_ := io.op.tadd_src.get)
       c
     }
     def colCtrl(j: Int): OuterProductColControl = {

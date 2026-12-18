@@ -104,8 +104,8 @@ object FPSpecRM          extends XDefaultInstructionField { override val width =
 object OPVE              extends NDefaultInstructionField // encoded in the OP-VE major opcode (1110111)
 object OPUMatmul         extends NDefaultInstructionField // sf.mm.*: reads tk operand rows from vs1/vs2
 object OPUKind           extends InstructionField {
-  val default: BitPat = BitPat(0.U(3.W))
-  val width: Int = 3
+  val default: BitPat = BitPat(0.U(4.W))
+  val width: Int = 4
 }
 object OPUKinds {
   val NONE    = 0
@@ -116,4 +116,5 @@ object OPUKinds {
   val ZERO    = 5 // sf.vtzero.t
   val DISCARD = 6 // sf.vtdiscard
   val SCALE   = 7 // vtscale (MXFP8 e8m0 block scales; non-standard)
+  val TADD    = 8 // vtadd (scaled tile add; non-standard)
 }
