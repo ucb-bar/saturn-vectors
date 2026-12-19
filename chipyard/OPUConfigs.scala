@@ -95,6 +95,12 @@ class VMEV512D256MxScaleShuttleConfig extends Config(new WithVMETile ++ new With
 // ... quarter width (R = VLEN/DLEN = 4)
 class VMEV256D64MxScaleShuttleConfig  extends Config(new WithVMETile ++ new WithVMEShuttle(256, 64, VMEVectorParams.opuMxScale))
 class VMEV512D128MxScaleShuttleConfig extends Config(new WithVMETile ++ new WithVMEShuttle(512, 128, VMEVectorParams.opuMxScale))
+// ... V512D256 with 4x the L2 (2 MB) and the TCM (1 MB): at M = N = 256, K = 512
+// a GEMM's A, B and C (512 KB) no longer fit the default 512 KB L2
+class VMEV512D256MxScaleBigMemShuttleConfig extends Config(
+  new freechips.rocketchip.subsystem.WithInclusiveCache(capacityKB = 2048) ++
+  new shuttle.common.WithTCM(size = 1L << 20) ++
+  new WithVMETile ++ new WithVMEShuttle(512, 256, VMEVectorParams.opuMxScale))
 // ... checked instruction by instruction against spike (testchipip cospike; run
 // with a spike that has Zvt, e.g. built against it via RISCV=<spike-zvt install>)
 class VMEV128D64MxCosimShuttleConfig extends Config(
