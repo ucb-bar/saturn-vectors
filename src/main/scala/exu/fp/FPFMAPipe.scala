@@ -403,7 +403,7 @@ class FPFMAPipe(depth: Int, elementwiseFP64: Boolean, segmentedFPFMA: Boolean)(i
 
   val nTandemFMA = dLenB / 8
 
-  val eidx = Mux(io.pipe(0).bits.acc, 0.U, io.pipe(0).bits.eidx)
+  val eidx = Mux(io.pipe(0).bits.acc && (io.pipe(0).bits.acc_ew || io.pipe(0).bits.acc_fold), 0.U, io.pipe(0).bits.eidx)
   val one_bits = Mux1H(Seq(vd_eew === 3.U, vd_eew === 2.U, vd_eew === 1.U),
                        Seq("h3FF0000000000000".U, "h3F8000003F800000".U, "h3C003C003C003C00".U))
   val fmaCmd = ctrl.uint(FPFMACmd)
