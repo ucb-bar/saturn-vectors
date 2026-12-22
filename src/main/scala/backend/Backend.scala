@@ -473,9 +473,19 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
       // a sub-tile's S scales: tile row (column) rsub*S + i + j*yDim feeds cell row i of cluster row j
       def subScales(sc: Vec[UInt], sub: UInt): Vec[UInt] =
         VecInit(sc.grouped(S).map(g => VecInit(g)).toSeq)(sub)
-      // FP32 row scales (useOpuTileAdd): vtadd's multiplier, 1.0 out of reset and
-      // after sf.vtzero, written by vtscale under vtype e32
-      val row_scf = if (useOpuTileAdd) Some(RegInit(VecInit.fill(opuParams.nMrfRegs, opuTE)("h3f800000".U(32.W))))
+      // Row scales (useOpuTileRowScale): vtadd's multiplier, 1.0 out of reset
+      // and after sf.vtzero, written by vtscale under vtype e32. FP32, or
+      // (useOpuTileScaleFP8) FP32 rounded to FP8's 4 significant bits as written,
+      // kept as {sign, exponent, 3-bit mantissa}.
+      val scfOne = if (useOpuTileScaleF32) "h3f800000".U(32.W) else "h3f8".U(12.W)
+      def scfWrite(x: UInt): UInt = if (useOpuTileScaleF32) x else {
+        // RNE to 3 mantissa bits, on the exponent and mantissa together (a carry
+        // out of the mantissa bumps the exponent; 2^128 rounds to Inf); NaN stays NaN
+        val inc = x(19) && (x(18, 0).orR || x(20))
+        val isNaN = x(30, 23).andR && x(22, 0).orR
+        Cat(x(31), Mux(isNaN, "h7fc".U(11.W), (x(30, 20) +& inc)(10, 0)))
+      }
+      val row_scf = if (useOpuTileRowScale) Some(RegInit(VecInit.fill(opuParams.nMrfRegs, opuTE)(scfOne)))
                     else None
       row_scf.foreach { rf =>
         val sub_f = subScales(rf(sc_tile), rsub)
@@ -501,12 +511,12 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
         when (vos.get.io.iss.valid && ctrl.scale_wen.get && f32 && !ctrl.scale_col.get) {
           for (e <- 0 until opuTE) {
             when (ctrl.scale_en.get(e % (S / 4)) && ctrl.scale_eg.get === (e / (S / 4)).U) {
-              rf(ctrl.scale_tile.get)(e) := wdata32(e % (S / 4))
+              rf(ctrl.scale_tile.get)(e) := scfWrite(wdata32(e % (S / 4)))
             }
           }
         }
         when (vos.get.io.iss.valid && ctrl.scale_reset.get) {
-          rf(ctrl.scale_tile.get).foreach(_ := "h3f800000".U)
+          rf(ctrl.scale_tile.get).foreach(_ := scfOne)
         }
       }
       when (vos.get.io.iss.valid && ctrl.scale_wen.get && !f32) {

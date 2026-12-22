@@ -30,6 +30,15 @@
 // take sf.mm, so it covers te x 2te of C per pass. -DVME_NO_VTADD leaves it out
 // (spike: --isa=..._xvtadd, which implies xvtscale).
 //
+// ds8e8ta: DeepSeek's blocks (below) with UE8M0 scales, each rounded up to a
+// power of two (as DeepSeek-V3.1), by the same kernel at 128 k per block: only
+// e8m0 row and column scales, so it runs on power-of-two vtadd
+// (opuTileAddF32Scale off), which builds with -DVME_TADD_POW2 to skip ds8ta.
+// ds8f8ta: ds8ta's kernel on FP8-precision row scales (opuTileAddFP8Scale): vtscale
+// rounds each f = sa * sw to 4 significant bits (RNE) and vtadd multiplies by
+// that; build with -DVME_TADD_FP8.
+// -DVME_MODES=<mask> runs a subset of the modes (bit i: mode_names[i]).
+//
 // Prints, per run: MXGEMM <name> <variant> M N K cycles hash, and the timed
 // call's mcycle window (MXW ...) for the +opu_trace=1 analysis (opacc_util.py).
 // VERIFY=1 (default) also checks C bit-exact against a scalar reference; it's
@@ -91,6 +100,10 @@ static uint32_t sbf[(MAX_K / BLK) * MAX_N] __attribute__((aligned(64)));
 
 static float dsa[(MAX_K / DSBLK) * MAX_M] __attribute__((aligned(64)));  // [k/128][m]
 static float dsw[(MAX_K / DSBLK) * DS_NWB] __attribute__((aligned(64)));  // [k/128][n/128]
+// ds8e8ta: the same blocks with UE8M0 scales (as DeepSeek-V3.1): each FP32 scale
+// rounded up to a power of two, as e8m0; the weight block's per column, for vtscale
+static uint8_t dsa8[(MAX_K / DSBLK) * MAX_M] __attribute__((aligned(64)));  // [k/128][m]
+static uint8_t dsw8c[(MAX_K / DSBLK) * MAX_N] __attribute__((aligned(64))); // [k/128][n]
 
 static uint32_t lcg_state = 1;
 static uint32_t lcg(void) { lcg_state = lcg_state * 1664525u + 1013904223u; return lcg_state >> 8; }
@@ -259,18 +272,21 @@ static void vme_dsgemm_2x2_sw(uint32_t* c, size_t M, size_t N, size_t K, size_t 
 // A rows in v0, v2, v4, v6, the two B column blocks' in v16.. and v24..; the
 // block's row scales go to v8 and its column scales to v10 / v12 (free during
 // the k-steps), then into result tiles 2, 3 by vtscale, and vtadd folds 0 -> 2
-// and 1 -> 3. M a multiple of te, N of 2*te.
+// and 1 -> 3. M a multiple of te, N of 2*te. blk k per block, its e8m0 row
+// scales at sar[(kb/blk)*M + m] and column scales at sbr[(kb/blk)*N + n]: MXFP8's
+// 32-k blocks (mxfp8ta), or DeepSeek's 128 with UE8M0 scales (ds8e8ta), which
+// needs only power-of-two vtadd (opuTileAddF32Scale off).
 static void vme_mxgemm_ta(uint32_t* c, size_t M, size_t N, size_t K, size_t te,
-                          int fmt_a, int fmt_b) {
+                          int fmt_a, int fmt_b, size_t blk, const uint8_t* sar, const uint8_t* sbr) {
   for (size_t m0 = 0; m0 < M; m0 += te) {
     for (size_t n0 = 0; n0 < N; n0 += 2*te) {
       if (fmt_b) vme_vsettnt_e8w4_alt(te); else vme_vsettnt_e8w4(te);
       vme_vsettm(te);
       vme_vsettk(4);
       VME_VTZERO(2); VME_VTZERO(3);
-      for (size_t kb = 0; kb < K; kb += BLK) {
+      for (size_t kb = 0; kb < K; kb += blk) {
         VME_VTZERO(0); VME_VTZERO(1);  // (also resets their scales: unscaled sf.mm)
-        for (size_t k0 = kb; k0 < kb + BLK; k0 += 4) {
+        for (size_t k0 = kb; k0 < kb + blk; k0 += 4) {
           const uint8_t* a0 = at + k0*M + m0;
           const uint8_t* b0 = bm + k0*N + n0;
           const uint8_t* b1 = b0 + te;
@@ -281,8 +297,8 @@ static void vme_mxgemm_ta(uint32_t* c, size_t M, size_t N, size_t K, size_t te,
           if (fmt_a) { VME_MM_E5_E4(0, 0, 16); VME_MM_E5_E4(1, 0, 24); }
           else       { VME_MM_E4_E4(0, 0, 16); VME_MM_E4_E4(1, 0, 24); }
         }
-        const uint8_t* sa_p = sa + (kb / BLK) * M + m0;
-        const uint8_t* sb_p = sb + (kb / BLK) * N + n0;
+        const uint8_t* sa_p = sar + (kb / blk) * M + m0;
+        const uint8_t* sb_p = sbr + (kb / blk) * N + n0;
         VME_LOAD_ROW("v8", sa_p); VME_LOAD_ROW("v10", sb_p); VME_LOAD_ROW("v12", sb_p + te);
         VME_VTSCALE(vme_tss(2, VME_TSS_ROW, 0), 8);  VME_VTSCALE(vme_tss(3, VME_TSS_ROW, 0), 8);
         VME_VTSCALE(vme_tss(2, VME_TSS_COL, 0), 10); VME_VTSCALE(vme_tss(3, VME_TSS_COL, 0), 12);
@@ -354,13 +370,30 @@ static void vme_dsgemm_ta(uint32_t* c, size_t M, size_t N, size_t K, size_t te,
 }
 #endif
 
-enum { MODE_FP8, MODE_MXFP8, MODE_MXFP8_SW, MODE_DS_SW, MODE_MXFP8_TA, MODE_DS_TA, N_ALL_MODES };
-static const char* mode_names[N_ALL_MODES] = {"fp8", "mxfp8", "mxfp8sw", "ds8sw", "mxfp8ta", "ds8ta"};
+enum { MODE_FP8, MODE_MXFP8, MODE_MXFP8_SW, MODE_DS_SW, MODE_MXFP8_TA, MODE_DS_TA, MODE_DS_E8_TA, MODE_DS_F8_TA, N_ALL_MODES };
+static const char* mode_names[N_ALL_MODES] = {"fp8", "mxfp8", "mxfp8sw", "ds8sw", "mxfp8ta", "ds8ta", "ds8e8ta", "ds8f8ta"};
 #ifdef VME_NO_VTADD
 #define N_MODES MODE_MXFP8_TA
 #else
 #define N_MODES N_ALL_MODES
 #endif
+// -DVME_MODES=<bit mask of modes> runs only those (an RTL run's time); ds8ta's
+// vtscale under e32 is illegal without FP32 row scales: -DVME_TADD_POW2 drops it.
+// ds8f8ta is ds8ta's kernel on FP8-precision row scales (opuTileAddFP8Scale,
+// -DVME_TADD_FP8), where vtscale rounds f to 4 significant bits: only there, and
+// ds8ta's FP32-exact reference not there.
+#ifndef VME_MODES
+#define VME_MODES ((1u << N_ALL_MODES) - 1)
+#endif
+#if defined(VME_TADD_POW2)
+#define VME_RUN_MODES (VME_MODES & ~(1u << MODE_DS_TA) & ~(1u << MODE_DS_F8_TA))
+#elif defined(VME_TADD_FP8)
+#define VME_RUN_MODES (VME_MODES & ~(1u << MODE_DS_TA))
+#else
+#define VME_RUN_MODES (VME_MODES & ~(1u << MODE_DS_F8_TA))
+#endif
+static inline int mode_on(int s) { return (VME_RUN_MODES >> s) & 1; }
+static inline int mode_ds(int s) { return s == MODE_DS_SW || s == MODE_DS_TA || s == MODE_DS_E8_TA || s == MODE_DS_F8_TA; }
 
 #if VERIFY
 // --- scalar reference: exact scaled product, one RNE rounding into FP32 per k ---
@@ -391,26 +424,36 @@ static uint32_t ref_step(uint32_t acc, double p) {
 }
 static double a_d[MAX_K * MAX_M], b_d[MAX_K * MAX_N];
 // mxfp8sw: per block, the unscaled products one rounding per k from +0, then
-// that block sum times its (exact, power-of-two) scales, one rounding into C
-static uint32_t ref_sw(size_t i, size_t j, size_t M, size_t N, size_t K) {
+// that block sum times its (exact, power-of-two) scales, one rounding into C;
+// bk k per block, e8m0 scales sar / sbr (ds8e8ta: 128, dsa8 / dsw8c)
+static uint32_t ref_sw(size_t i, size_t j, size_t M, size_t N, size_t K,
+                       size_t bk, const uint8_t* sar, const uint8_t* sbr) {
   uint32_t acc = 0;
-  for (size_t kb = 0; kb < K; kb += BLK) {
+  for (size_t kb = 0; kb < K; kb += bk) {
     uint32_t blk = 0;
-    for (size_t k = kb; k < kb + BLK; k++) blk = ref_step(blk, a_d[k*M + i] * b_d[k*N + j]);
-    acc = ref_step(acc, (double)u2f(blk) * pow2d(sa[(kb/BLK)*M + i] + sb[(kb/BLK)*N + j] - 254));
+    for (size_t k = kb; k < kb + bk; k++) blk = ref_step(blk, a_d[k*M + i] * b_d[k*N + j]);
+    acc = ref_step(acc, (double)u2f(blk) * pow2d(sar[(kb/bk)*M + i] + sbr[(kb/bk)*N + j] - 254));
   }
   return acc;
 }
 // ds8sw: per 128-k block, the unscaled products one rounding per k from +0, then
 // that block sum times s = sa * sw (rounded to FP32, as the kernel's fmul.s),
-// one rounding into C (vfmul / vfmacc: the exact product, rounded once)
-static uint32_t ref_ds(size_t i, size_t j, size_t M, size_t N, size_t K) {
+// one rounding into C (vfmul / vfmacc: the exact product, rounded once).
+// f8: ds8f8ta, s then rounded to 4 significant bits (RNE), as vtscale stores it.
+static float round_sig4(float x) {
+  uint32_t u = f2u(x);
+  if ((u & 0x7f800000) == 0x7f800000) return x;  // Inf, NaN
+  uint32_t inc = ((u >> 19) & 1) && ((u & 0x7ffff) || ((u >> 20) & 1));
+  return u2f(((u & 0xfff00000) + (inc << 20)));
+}
+static uint32_t ref_ds(size_t i, size_t j, size_t M, size_t N, size_t K, int f8) {
   uint32_t acc = 0;
   for (size_t kb = 0; kb < K; kb += DSBLK) {
     uint32_t blk = 0;
     for (size_t k = kb; k < kb + DSBLK; k++) blk = ref_step(blk, a_d[k*M + i] * b_d[k*N + j]);
     volatile float s = dsa[(kb/DSBLK)*M + i] * dsw[(kb/DSBLK)*DS_NWB + j/DSBLK];
-    acc = ref_step(acc, (double)u2f(blk) * (double)s);
+    float f = f8 ? round_sig4(s) : s;
+    acc = ref_step(acc, (double)u2f(blk) * (double)f);
   }
   return acc;
 }
@@ -421,12 +464,19 @@ static int verify(size_t M, size_t N, size_t K, int fmt_a, int fmt_b, int mode) 
     for (size_t j = 0; j < N; j++) b_d[k*N + j] = fp8_to_double(bm[k*N + j], fmt_b) * pow2d(scaled ? sb[(k/BLK)*N + j] - 127 : 0);
   }
   int failed = 0;
+  // -DVME_VERIFY_STRIDE=s checks every s-th entry of C only (RTL simulation)
+#ifndef VME_VERIFY_STRIDE
+#define VME_VERIFY_STRIDE 1
+#endif
   for (size_t i = 0; i < M; i++)
     for (size_t j = 0; j < N; j++) {
+      if ((i * N + j) % VME_VERIFY_STRIDE) continue;
       uint32_t acc = 0;
       // vtadd rounds as the software variant does
-      if (mode == MODE_MXFP8_SW || mode == MODE_MXFP8_TA) acc = ref_sw(i, j, M, N, K);
-      else if (mode == MODE_DS_SW || mode == MODE_DS_TA) acc = ref_ds(i, j, M, N, K);
+      if (mode == MODE_MXFP8_SW || mode == MODE_MXFP8_TA) acc = ref_sw(i, j, M, N, K, BLK, sa, sb);
+      else if (mode == MODE_DS_E8_TA) acc = ref_sw(i, j, M, N, K, DSBLK, dsa8, dsw8c);
+      else if (mode == MODE_DS_SW || mode == MODE_DS_TA || mode == MODE_DS_F8_TA)
+        acc = ref_ds(i, j, M, N, K, mode == MODE_DS_F8_TA);
       else for (size_t k = 0; k < K; k++) acc = ref_step(acc, a_d[k*M + i] * b_d[k*N + j]);
       if (acc != c_vme[i*N + j] && failed++ < 4)
         printf("FAILED at C[%lu][%lu]: got 0x%08x expected 0x%08x\n", i, j, c_vme[i*N + j], acc);
@@ -453,8 +503,9 @@ static void gemm(int mode, size_t M, size_t N, size_t K, size_t te, int fmt_a, i
   if (mode == MODE_MXFP8_SW) vme_mxgemm_2x2_sw(c_vme, M, N, K, te, fmt_a, fmt_b);
   else if (mode == MODE_DS_SW) vme_dsgemm_2x2_sw(c_vme, M, N, K, te, fmt_a, fmt_b);
 #ifndef VME_NO_VTADD
-  else if (mode == MODE_MXFP8_TA) vme_mxgemm_ta(c_vme, M, N, K, te, fmt_a, fmt_b);
-  else if (mode == MODE_DS_TA) vme_dsgemm_ta(c_vme, M, N, K, te, fmt_a, fmt_b);
+  else if (mode == MODE_MXFP8_TA) vme_mxgemm_ta(c_vme, M, N, K, te, fmt_a, fmt_b, BLK, sa, sb);
+  else if (mode == MODE_DS_E8_TA) vme_mxgemm_ta(c_vme, M, N, K, te, fmt_a, fmt_b, DSBLK, dsa8, dsw8c);
+  else if (mode == MODE_DS_TA || mode == MODE_DS_F8_TA) vme_dsgemm_ta(c_vme, M, N, K, te, fmt_a, fmt_b);
 #endif
   else vme_mxgemm_2x2(c_vme, M, N, K, te, fmt_a, fmt_b, mode == MODE_MXFP8);
 }
@@ -484,6 +535,12 @@ static float u2f_scale(uint32_t e, uint32_t m) {
   float f; memcpy(&f, &u, 4); return f;
 }
 
+// The e8m0 scale of the least power of two >= a positive normal x
+static uint8_t ue8m0_ceil(float x) {
+  uint32_t u; memcpy(&u, &x, 4);
+  return (uint8_t)((u >> 23) + ((u & 0x7fffff) != 0));
+}
+
 int main(void) {
   size_t te = vme_vsettnt_e32w1((size_t)-1);
   if (2 * te > MAX_M) { printf("TE %lu too large\n", te); exit(1); }
@@ -497,8 +554,21 @@ int main(void) {
   // FP32 scales 2^-4..2^4 with random significands (the paper's max-abs scales are general FP32)
   for (size_t i = 0; i < (MAX_K / DSBLK) * MAX_M; i++) dsa[i] = u2f_scale(lcg(), lcg());
   for (size_t i = 0; i < (MAX_K / DSBLK) * DS_NWB; i++) dsw[i] = u2f_scale(lcg(), lcg());
+  for (size_t i = 0; i < (MAX_K / DSBLK) * MAX_M; i++) dsa8[i] = ue8m0_ceil(dsa[i]);
+  for (size_t kb = 0; kb < MAX_K / DSBLK; kb++)
+    for (size_t n = 0; n < MAX_N; n++) dsw8c[kb * MAX_N + n] = ue8m0_ceil(dsw[kb * DS_NWB + n / DSBLK]);
 
   int any_failed = 0;
+#ifdef VME_SMOKE
+  // -DVME_SMOKE (with VERIFY=1, for a bit-exact check in RTL simulation, where
+  // the reference is slow): one 256-k run per mode in VME_MODES, te x 2te for
+  // the vtadd kernels, 2te x 2te (their least) for the others
+  for (int s = 0; s < N_MODES; s++) {
+    int ta = s == MODE_MXFP8_TA || s == MODE_DS_TA || s == MODE_DS_E8_TA || s == MODE_DS_F8_TA;
+    if (mode_on(s)) any_failed |= run(ta ? te : 2 * te, 2 * te, 256, te, 0, s);
+  }
+  return any_failed;
+#endif
 #ifdef VME_KSWEEP
   // K sweep at M = N = 4 TE, e4m3 x e4m3, every mode (the DeepSeek ones at K a
   // multiple of 128): the opacc-utilization sweeps (needs MAX_M, MAX_N >= 4 TE)
@@ -506,20 +576,20 @@ int main(void) {
   static const size_t ks[] = {32, 64, 128, 256, 512};
   for (size_t i = 0; i < sizeof(ks) / sizeof(ks[0]); i++)
     for (int s = 0; s < N_MODES; s++) {
-      if ((s == MODE_DS_SW || s == MODE_DS_TA) && ks[i] % DSBLK) continue;
+      if (!mode_on(s) || (mode_ds(s) && ks[i] % DSBLK)) continue;
       any_failed |= run(4 * te, 4 * te, ks[i], te, 0, s);
     }
   return any_failed;
 #endif
   // every format pair, small (K = 128: one ds8 block)
   for (int v = 0; v < 4; v++)
-    for (int s = 0; s < N_MODES; s++) any_failed |= run(2 * te, 2 * te, 128, te, v, s);
+    for (int s = 0; s < N_MODES; s++) if (mode_on(s)) any_failed |= run(2 * te, 2 * te, 128, te, v, s);
   // timing shapes, e4m3 x e4m3
   static const size_t shapes[][3] = {{32, 32, 512}, {64, 64, 256}, {64, 64, 512}};
   for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
     size_t M = shapes[i][0], N = shapes[i][1], K = shapes[i][2];
     if (M % (2 * te) || N % (2 * te)) continue;
-    for (int s = 0; s < N_MODES; s++) any_failed |= run(M, N, K, te, 0, s);
+    for (int s = 0; s < N_MODES; s++) if (mode_on(s) && !(mode_ds(s) && K % DSBLK)) any_failed |= run(M, N, K, te, 0, s);
   }
   return any_failed;
 }

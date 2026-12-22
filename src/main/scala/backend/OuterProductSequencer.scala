@@ -77,7 +77,7 @@ class OuterProductSequencerIO(implicit p: Parameters) extends SequencerIO(new Ou
   *     to A) or columns (1, tn, applied to B). They live in Backend, not the MRF:
   *     an opacc takes its scales when it issues, so vtscale doesn't wait for
   *     in-flight FP8 accumulations, and sf.vtzero resets its tile's scales to 1.0.
-  *  vtscale rs1=TSS, vs2                                 (vtype e32, w1; useOpuTileAdd)
+  *  vtscale rs1=TSS, vs2                                 (vtype e32, w1; useOpuTileRowScale)
   *     FP32 row scales (tm of them, from the vs2 group) for TSS[30:29]'s rows: vtadd's
   *     multiplier, 1.0 out of reset and after sf.vtzero. The column pattern is a no-op.
   *  vtadd mtd, mts                                   (any matrix vtype; useOpuTileAdd)
@@ -161,7 +161,7 @@ class OuterProductSequencer(implicit p: Parameters) extends Sequencer[OuterProdu
     val d_scale = (if (useOpuScale) kind === OPUKinds.SCALE.U else false.B)
     val d_tadd  = (if (useOpuTileAdd) kind === OPUKinds.TADD.U else false.B)
     val d_col   = tss(24)
-    val d_scale_f32 = d_scale && (if (useOpuTileAdd) dis_inst.vconfig.vtype.vsew === 2.U else false.B)
+    val d_scale_f32 = d_scale && (if (useOpuTileRowScale) dis_inst.vconfig.vtype.vsew === 2.U else false.B)
     val d_scale_len = Mux(d_col, tn, tm) // a scale per tile row, or per tile column
     val d_empty = Mux(d_mm, tm === 0.U || tn === 0.U || tk === 0.U,
                   Mux(d_zero || d_tadd, tm === 0.U || tn === 0.U,

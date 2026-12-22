@@ -504,6 +504,18 @@ case class VectorParams(
   // kernel accumulate a block unscaled in scratch tiles, then fold it into
   // result tiles scaled. Needs useOpuScale.
   useOpuTileAdd: Boolean = false,
+  // vtadd's FP32 row scales (vtscale under vtype e32), the multiplier f in
+  // mtd += mts * f * 2^rs * 2^cs. Off, vtadd scales by the e8m0 row and column
+  // scales alone (block scales that are powers of two, e.g. DeepSeek's UE8M0):
+  // each cell's FMA then adds mts's entry in place of its product, so its
+  // multiplier stays the FP8 4 x 4 bits instead of a full FP32 24 x 24.
+  opuTileAddF32Scale: Boolean = true,
+  // With opuTileAddF32Scale off: vtadd keeps a row scale f, of FP8 precision.
+  // vtscale under vtype e32 still loads FP32 values, rounded (RNE) to 4
+  // significant bits as they're written -- any E4M3 or E5M2 value exactly, with
+  // FP32's exponent range -- so each cell's multiplier is 24 x 4 bits (the
+  // source entry times f) instead of 24 x 24.
+  opuTileAddFP8Scale: Boolean = false,
 
   // OPU array pipelining: N register stages cut each side of the cluster array
   // into N+1 sections, broadcast within a section and a cycle apart between
@@ -562,7 +574,8 @@ case class VectorParams(
     saturn.insns.SF_VTZERO_T,
     saturn.insns.SF_VTDISCARD) ++
     (if (useOpuScale) Seq(saturn.insns.SF_VTSCALE) else Nil) ++ // MXFP8 block scales (FP8 path only)
-    (if (useOpuTileAdd) Seq(saturn.insns.SF_VTADD, saturn.insns.SF_VTSCALE_F32) else Nil)
+    (if (useOpuTileAdd) Seq(saturn.insns.SF_VTADD) else Nil) ++
+    (if (useOpuTileAdd && (opuTileAddF32Scale || opuTileAddFP8Scale)) Seq(saturn.insns.SF_VTSCALE_F32) else Nil)
   // Matrix configurations accepted by vsetvl when vtwiden != 0: (SEW, TWIDEN)
   def opuMatrixTypes: Seq[(Int, Int)] = if (useOpu) Seq((8, 4), (32, 1)) else Nil
   // Tile edge for TEW=32 tiles: one tile row of 8-bit operands fills a vector register
@@ -590,6 +603,7 @@ case class VectorParams(
   require(!tlStoreTilePort || tlSplitPorts, "tlStoreTilePort needs tlSplitPorts")
   require(!useOpuScale || (useOpu && useMxOPU), "useOpuScale needs the Mx OPU (useMxOPU)")
   require(!useOpuTileAdd || useOpuScale, "useOpuTileAdd needs useOpuScale")
+  require(!(opuTileAddF32Scale && opuTileAddFP8Scale), "opuTileAddFP8Scale needs opuTileAddF32Scale off")
   require(mLen >= 64 && mLen <= 512, "mLen must be >= 64 and <= 512")
   require((mLen & (mLen - 1)) == 0, "mLen must be power of 2")
 }
@@ -613,6 +627,14 @@ trait HasVectorParams extends HasVectorConsts { this: HasCoreParameters =>
   def useOpuColReadout = vParams.useOpuColReadout
   def useOpuScale = vParams.useOpuScale
   def useOpuTileAdd = vParams.useOpuTileAdd
+  // vtadd with FP32 row scales (VectorParams.opuTileAddF32Scale)
+  def useOpuTileScaleF32 = vParams.useOpuTileAdd && vParams.opuTileAddF32Scale
+  // vtadd with FP8-precision row scales (VectorParams.opuTileAddFP8Scale)
+  def useOpuTileScaleFP8 = vParams.useOpuTileAdd && !vParams.opuTileAddF32Scale && vParams.opuTileAddFP8Scale
+  // vtadd has a row scale f (vtscale under e32), of either precision
+  def useOpuTileRowScale = useOpuTileScaleF32 || useOpuTileScaleFP8
+  // A stored row scale: FP32, or FP8 precision's {sign, 8-bit exponent, 3-bit mantissa}
+  def opuTileRowScaleBits = if (useOpuTileScaleF32) 32 else 12
 
   def opuParams = OPUParameters()
   def opuTE = vParams.opuTE(vLen)

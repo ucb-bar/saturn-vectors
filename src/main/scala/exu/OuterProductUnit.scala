@@ -95,12 +95,24 @@ object OPUScale {
 
 /** MulAddRecFNPipe (a * b + c, latency <= 2) with its operands in a wider
   * format (expWidth, sigWidth) than its result (outExpWidth, outSigWidth): the
-  * exact sum is rounded once, straight into the result's format. */
-class OPUScaledFMAPipe(latency: Int, expWidth: Int, sigWidth: Int, outExpWidth: Int, outSigWidth: Int) extends Module {
-  override def desiredName = s"OPUScaledFMAPipe_l${latency}_e${expWidth}_s${sigWidth}_oe${outExpWidth}_os${outSigWidth}"
+  * exact sum is rounded once, straight into the result's format.
+  *
+  * mulSigBitsA (mulSigBitsB) < sigWidth: a's (b's) significand has only its
+  * top that many bits nonzero (an FP8 operand widened, or an FP8-precision
+  * scale), so the multiplier is built that wide. addABypass: `addA` (an input)
+  * adds a instead of a * b; b must then be 1.0 (any exponent), and a's full
+  * significand takes the product's place, exactly the full multiplier's a * 1.0. */
+class OPUScaledFMAPipe(latency: Int, expWidth: Int, sigWidth: Int, outExpWidth: Int, outSigWidth: Int,
+                       mulSigBitsA: Int = 0, mulSigBitsB: Int = 0, addABypass: Boolean = false) extends Module {
+  def mulBits(n: Int) = if (n > 0 && n < sigWidth) n else sigWidth
+  val bitsA = mulBits(mulSigBitsA)
+  val bitsB = mulBits(mulSigBitsB)
+  override def desiredName = s"OPUScaledFMAPipe_l${latency}_e${expWidth}_s${sigWidth}_oe${outExpWidth}_os${outSigWidth}" +
+    (if (bitsA < sigWidth || bitsB < sigWidth) s"_m${bitsA}x${bitsB}" else "") + (if (addABypass) "_add" else "")
   require(latency <= 2)
   val io = IO(new Bundle {
     val validin = Input(Bool())
+    val addA = if (addABypass) Some(Input(Bool())) else None
     val a = Input(UInt((expWidth + sigWidth + 1).W))
     val b = Input(UInt((expWidth + sigWidth + 1).W))
     val c = Input(UInt((expWidth + sigWidth + 1).W))
@@ -116,7 +128,10 @@ class OPUScaledFMAPipe(latency: Int, expWidth: Int, sigWidth: Int, outExpWidth: 
   preMul.io.a := io.a
   preMul.io.b := io.b
   preMul.io.c := io.c
-  val mulAddResult = (preMul.io.mulAddA * preMul.io.mulAddB) +& preMul.io.mulAddC
+  val (loA, loB) = (sigWidth - bitsA, sigWidth - bitsB)
+  val mul = (preMul.io.mulAddA(sigWidth - 1, loA) * preMul.io.mulAddB(sigWidth - 1, loB)) << (loA + loB)
+  val product = io.addA.map(add => Mux(add, preMul.io.mulAddA << (sigWidth - 1), mul)).getOrElse(mul)
+  val mulAddResult = product +& preMul.io.mulAddC
 
   val postmul_regs = if (latency > 0) 1 else 0
   postMul.io.fromPreMul   := Pipe(io.validin, preMul.io.toPostMul, postmul_regs).bits
@@ -152,7 +167,7 @@ class OuterProductCell(implicit p: Parameters) extends CoreModule()(p) with HasO
     val e5m2_t = if (useMxOPU) Some(Input(Bool())) else None  // B operand is E5M2 (else E4M3)
     val rm = if (useMxOPU) Some(Input(UInt(3.W))) else None   // frm for the FP32 accumulate
     val sc_l = if (useOpuScale) Some(Input(UInt(8.W))) else None // e8m0 scale of this row's A
-    val tsc_l = if (useOpuTileAdd) Some(Input(UInt(32.W))) else None // FP32 row scale: vtadd's multiplier
+    val tsc_l = if (useOpuTileRowScale) Some(Input(UInt(opuTileRowScaleBits.W))) else None // row scale: vtadd's multiplier
     val sc_t = if (useOpuScale) Some(Input(UInt(8.W))) else None // e8m0 scale of this column's B
     // vtadd (with macc and fp8): accumulate tile tadd_src's entry at mrf_idx, scaled,
     // instead of the operands' product
@@ -225,15 +240,30 @@ class OuterProductCell(implicit p: Parameters) extends CoreModule()(p) with HasO
       // scale (1.0 unless vtscale e32 set it), the same way: FP32 source and f
       // widen exactly and their product is exact in the FMA, so the scaled add is
       // rounded once too.
-      val fma = Module(new OPUScaledFMAPipe(fp8MaccLatency, OPUScale.W.exp, OPUScale.W.sig, FType.S.exp, FType.S.sig))
+      // Without FP32 row scales (opuTileAddF32Scale off) b is never wider than
+      // FP8's 4 significand bits: with FP8-precision row scales
+      // (useOpuTileScaleFP8) the multiplier is 24 x 4 (vtadd's source entry
+      // times f); without row scales a too (4 x 4), and vtadd adds its source
+      // entry in the product's place (b = 1.0) instead.
+      val pow2 = useOpuTileAdd && !useOpuTileRowScale
+      val fma = Module(new OPUScaledFMAPipe(fp8MaccLatency, OPUScale.W.exp, OPUScale.W.sig, FType.S.exp, FType.S.sig,
+        mulSigBitsA = if (useOpuTileRowScale) 0 else MXFType.E5M3.sig,
+        mulSigBitsB = if (useOpuTileScaleF32) 0 else MXFType.E5M3.sig,
+        addABypass = pow2))
       fma.io.validin := f8macc
       fma.io.roundingMode := io.rm.get
       fma.io.detectTininess := hardfloat.consts.tininess_afterRounding
+      fma.io.addA.foreach(_ := tadd)
       val a_w = widen(f8a, MXFType.E5M3, OPUScale.W, f8macc)
       val b_w = widen(f8b, MXFType.E5M3, OPUScale.W, f8macc)
-      val (tadd_a, tadd_b) = if (useOpuTileAdd) {
+      // a stored row scale as FP32 (FP8 precision: its low 20 mantissa bits zero)
+      def tscF32(x: UInt): UInt = if (useOpuTileScaleF32) x else Cat(x, 0.U(20.W))
+      val (tadd_a, tadd_b) = if (useOpuTileRowScale) {
         (Mux(tadd, widen(FType.S.recode(f8Operand(tadd_data)), FType.S, OPUScale.W, f8macc && tadd), a_w),
-         Mux(tadd, widen(FType.S.recode(f8Operand(io.tsc_l.get)), FType.S, OPUScale.W, f8macc && tadd), b_w))
+         Mux(tadd, widen(FType.S.recode(f8Operand(tscF32(io.tsc_l.get))), FType.S, OPUScale.W, f8macc && tadd), b_w))
+      } else if (useOpuTileAdd) {
+        (Mux(tadd, widen(FType.S.recode(f8Operand(tadd_data)), FType.S, OPUScale.W, f8macc && tadd), a_w),
+         Mux(tadd, widen(FType.S.recode("h3f800000".U(32.W)), FType.S, OPUScale.W, true.B), b_w))
       } else (a_w, b_w)
       fma.io.a := OPUScale.scale(tadd_a, f8Operand(io.sc_l.get))
       fma.io.b := OPUScale.scale(tadd_b, f8Operand(io.sc_t.get))
@@ -320,7 +350,7 @@ class OuterProductCluster(implicit p : Parameters) extends CoreModule()(p) with 
     val e5m2_t = if (useMxOPU) Some(Input(Bool())) else None
     val rm     = if (useMxOPU) Some(Input(UInt(3.W))) else None
     val sc_l   = if (useOpuScale) Some(Input(Vec(clusterYdim, UInt(8.W)))) else None // per cell row
-    val tsc_l  = if (useOpuTileAdd) Some(Input(Vec(clusterYdim, UInt(32.W)))) else None
+    val tsc_l  = if (useOpuTileRowScale) Some(Input(Vec(clusterYdim, UInt(opuTileRowScaleBits.W)))) else None
     val sc_t   = if (useOpuScale) Some(Input(Vec(clusterXdim, UInt(8.W)))) else None // per cell column
     val tadd     = if (useOpuTileAdd) Some(Input(Bool())) else None
     val tadd_src = if (useOpuTileAdd) Some(Input(UInt(log2Ceil(opuParams.nMrfRegs).W))) else None
@@ -394,7 +424,7 @@ class OuterProductControl(implicit p: Parameters) extends CoreBundle()(p) with H
   // e8m0 block scales of the opacc's rows (A) and columns (B), laid out as in_l / in_t
   // (set in Backend from its scale registers)
   val sc_l      = if (useOpuScale) Some(Vec(yDim, Vec(clusterYdim, UInt(8.W)))) else None
-  val tsc_l     = if (useOpuTileAdd) Some(Vec(yDim, Vec(clusterYdim, UInt(32.W)))) else None // FP32 row scales (vtadd)
+  val tsc_l     = if (useOpuTileRowScale) Some(Vec(yDim, Vec(clusterYdim, UInt(opuTileRowScaleBits.W)))) else None // row scales (vtadd)
   val sc_t      = if (useOpuScale) Some(Vec(xDim, Vec(clusterXdim, UInt(8.W)))) else None
   // vtscale: write the scales at element group scale_eg (rvs2's S bytes, enabled by
   // scale_en) into tile scale_tile's row (scale_col = 0) or column scales; vtzero
@@ -405,7 +435,7 @@ class OuterProductControl(implicit p: Parameters) extends CoreBundle()(p) with H
   val scale_col   = if (useOpuScale) Some(Bool()) else None
   val scale_tile  = if (useOpuScale) Some(UInt(log2Ceil(opuParams.nMrfRegs).W)) else None
   val scale_eg    = if (useOpuScale) Some(UInt((log2Ceil(4 * vLen / dLen) max 1).W)) else None
-  val scale_f32   = if (useOpuTileAdd) Some(Bool()) else None // FP32 row scales, S/4 per element group
+  val scale_f32   = if (useOpuTileRowScale) Some(Bool()) else None // FP32 row scales, S/4 per element group
   val scale_en    = if (useOpuScale) Some(Vec(subTileEdge, Bool())) else None
 
   // same values broadcast horizontally (one per cluster row)
@@ -480,7 +510,7 @@ class OuterProductRowControl(implicit p: Parameters) extends CoreBundle()(p) wit
   val e5m2_t      = if (useMxOPU) Some(Bool()) else None
   val rm          = if (useMxOPU) Some(UInt(3.W)) else None
   val sc_l        = if (useOpuScale) Some(Vec(clusterYdim, UInt(8.W))) else None
-  val tsc_l       = if (useOpuTileAdd) Some(Vec(clusterYdim, UInt(32.W))) else None
+  val tsc_l       = if (useOpuTileRowScale) Some(Vec(clusterYdim, UInt(opuTileRowScaleBits.W))) else None
   val tadd        = if (useOpuTileAdd) Some(Bool()) else None
   val tadd_src    = if (useOpuTileAdd) Some(UInt(log2Ceil(opuParams.nMrfRegs).W)) else None
 }
