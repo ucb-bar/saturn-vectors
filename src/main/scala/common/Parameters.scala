@@ -464,6 +464,13 @@ trait HasVectorParams extends HasVectorConsts { this: HasCoreParameters =>
     val fracBits = (8 << sew) - expBits - 1
     Cat(1.U, ~(0.U(expBits.W)), 0.U(fracBits.W))
   }
+  // Canonical quiet NaN. It is the identity of the IEEE 754-2019 minimumNumber/maximumNumber
+  // operations used by vfredmin/vfredmax: op(x, qNaN) = x, and op(NaN, qNaN) = qNaN.
+  def canonicalNaNFPUInt(sew: Int) = {
+    val expBits = Seq(4, 5, 8, 11)(sew)
+    val fracBits = (8 << sew) - expBits - 1
+    Cat(0.U(1.W), ~(0.U(expBits.W)), 1.U(1.W), 0.U((fracBits - 1).W))
+  }
   def get_arch_mask(reg: UInt, emul: UInt) = VecInit.tabulate(4)({ lmul =>
     FillInterleaved(1 << lmul, UIntToOH(reg >> lmul)((32>>lmul)-1,0))
   })(emul)
