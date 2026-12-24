@@ -271,7 +271,7 @@ class ExecuteSequencer(supported_insns: Seq[VectorInstruction], maxPipeDepth: In
   io.vgu.slide_req.valid := iss_valid && read_slide_buffer && io.iss.ready && usesPerm.B
   io.vgu.gather_eidx.ready := iss_valid && read_eidx_buffer && io.iss.ready && usesPerm.B
   io.iss.valid := iss_valid
-  io.acc_ready := iss_valid && renacc && usesAcc.B
+  io.acc_ready := iss_valid && renacc && io.iss.ready && usesAcc.B
 
   io.iss.bits.rvs1_eew  := vs1_eew
   io.iss.bits.rvs2_eew  := vs2_eew
