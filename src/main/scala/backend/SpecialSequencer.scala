@@ -101,8 +101,8 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction])(implicit p: Parameters
       (dis_ctrl.bool(AccInitOnes)  , ~(0.U(dLen.W))),
       (dis_ctrl.bool(AccInitPos)   , VecInit.tabulate(4)({sew => Fill(dLenB >> sew, maxPosUInt(sew))})(dis_vd_eew)),
       (dis_ctrl.bool(AccInitNeg)   , VecInit.tabulate(4)({sew => Fill(dLenB >> sew, minNegUInt(sew))})(dis_vd_eew)),
-      (acc_init_fp_pos, VecInit.tabulate(4)({sew => Fill(dLenB >> sew, maxPosFPUInt(sew))})(dis_vd_eew)),
-      (acc_init_fp_neg, VecInit.tabulate(4)({sew => Fill(dLenB >> sew, minNegFPUInt(sew))})(dis_vd_eew))
+      (acc_init_fp_pos, VecInit.tabulate(4)({sew => Fill(dLenB >> sew, canonicalNaNFPUInt(sew))})(dis_vd_eew)),
+      (acc_init_fp_neg, VecInit.tabulate(4)({sew => Fill(dLenB >> sew, canonicalNaNFPUInt(sew))})(dis_vd_eew))
     )).asTypeOf(Vec(dLenB, UInt(8.W)))
 
     acc_init_sel(0) := dis_ctrl.bool(AccInitZeros)
@@ -160,8 +160,8 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction])(implicit p: Parameters
     ~(0.U(dLen.W)),
     VecInit.tabulate(4)({sew => Fill(dLenB >> sew, maxPosUInt(sew))})(vd_eew),
     VecInit.tabulate(4)({sew => Fill(dLenB >> sew, minNegUInt(sew))})(vd_eew),
-    VecInit.tabulate(4)({sew => Fill(dLenB >> sew, maxPosFPUInt(sew))})(vd_eew),
-    VecInit.tabulate(4)({sew => Fill(dLenB >> sew, minNegFPUInt(sew))})(vd_eew)
+    VecInit.tabulate(4)({sew => Fill(dLenB >> sew, canonicalNaNFPUInt(sew))})(vd_eew),
+    VecInit.tabulate(4)({sew => Fill(dLenB >> sew, canonicalNaNFPUInt(sew))})(vd_eew)
   ))
 
 
