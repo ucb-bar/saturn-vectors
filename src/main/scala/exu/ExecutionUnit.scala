@@ -138,6 +138,11 @@ class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String)(implicit p
       val vat = Mux1H(write_pipe_sel, pipe_bits.map(_.vat))
       io.pipe_write.valid := Mux1H(write_fu_sel, pipe_fus.map(_._1.io.write.valid)) && (!acc || tail)
       io.pipe_write.bits := Mux1H(write_fu_sel, pipe_fus.map(_._1.io.write.bits))
+      when (tail && Mux1H(write_pipe_sel, pipe_bits.map(_.acc_none))) {
+        // Bypass the FU, which would canonicalize NaNs
+        io.pipe_write.bits.mask := FillInterleaved(8, eewByteMask(Mux1H(write_pipe_sel, pipe_bits.map(_.vd_eew))))
+        io.pipe_write.bits.data := Mux1H(write_pipe_sel, pipe_bits.map(_.rvs2_elem))
+      }
       io.acc_write.valid := acc && !tail
       io.acc_write.bits := Mux1H(write_fu_sel, pipe_fus.map(_._1.io.write.bits))
       io.completed.valid := tail

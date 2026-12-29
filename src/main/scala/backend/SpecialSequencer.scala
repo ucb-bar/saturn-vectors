@@ -15,6 +15,7 @@ class SpecialSequencerIO(implicit p: Parameters) extends SequencerIO(new Special
   val acc_init_resp = Input(UInt(dLen.W))
   val acc_fu_resp = Input(Valid(new VectorWrite(dLen)))
   val acc_done = Input(Bool())
+  val acc_none = Output(Bool())
 }
 
 class SpecialSequencer(exu_insns: Seq[VectorInstruction])(implicit p: Parameters) extends Sequencer[SpecialMicroOp]()(p) {
@@ -39,6 +40,7 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction])(implicit p: Parameters
   val slide_offset = Reg(UInt((1+log2Ceil(maxVLMax)).W))
   val acc_e0 = Reg(Bool())
   val acc_busy = Reg(Bool())
+  val acc_active = Reg(Bool())
   val acc_reg = Reg(Vec(dLenB, UInt(8.W)))
   val acc_init_sel = Reg(Vec(6, Bool()))
   val acc_elementwise = Reg(Bool())
@@ -96,6 +98,7 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction])(implicit p: Parameters
     acc := !dis_inst.vmu && dis_ctrl.bool(Reduction)
     acc_e0 := true.B
     acc_busy := false.B
+    acc_active := false.B
     acc_reg := Mux1H(Seq(
       (dis_ctrl.bool(AccInitZeros) ,   0.U(dLen.W)),
       (dis_ctrl.bool(AccInitOnes)  , ~(0.U(dLen.W))),
@@ -189,8 +192,13 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction])(implicit p: Parameters
 
   when (io.acc_fu_resp.valid) {
     acc_busy := false.B
+    when (io.acc_fu_resp.bits.mask =/= 0.U) { acc_active := true.B }
     for (i <- 0 until dLenB) when (io.acc_fu_resp.bits.mask(i*8)) { acc_reg(i) := io.acc_fu_resp.bits.data >> (i*8) }
   }
+
+  // Without an active element, these copy vs1[0] unmodified. Unordered sums may canonicalize it.
+  io.acc_none := !acc_active && inst.opff6.isOneOf(
+    OPFFunct6.fredosum, OPFFunct6.fwredosum, OPFFunct6.fredmin, OPFFunct6.fredmax)
 
   when (io.iss.fire && !tail) {
     when (next_is_new_eg(eidx, next_eidx, incr_eew, false.B) && vParams.enableChaining.B) {

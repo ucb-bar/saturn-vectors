@@ -233,6 +233,7 @@ class ExecuteMicroOp(nFUs: Int)(implicit p: Parameters) extends CoreBundle()(p) 
 class ExecuteMicroOpWithData(nFUs: Int)(implicit p: Parameters) extends ExecuteMicroOp(nFUs) {
   val rmask   = UInt(dLenB.W)
   val wmask   = UInt(dLenB.W)
+  val acc_none = Bool()
 
   val rvs1_data = UInt(dLen.W)
   val rvs2_data = UInt(dLen.W)
