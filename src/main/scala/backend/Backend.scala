@@ -382,7 +382,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   val index_access_hazard = ((allSeqs.map(_.io.seq_hazard).map { h =>
     h.valid && ((h.bits.wintent & index_access_eg_oh) =/= 0.U)
   } ++ allIssQs.map(_.io.hazards).flatten.map { h =>
-    h.valid && h.bits.wintent(io.index_access.vrs)
+    h.valid && h.bits.wintent((index_access_eg >> log2Ceil(egsPerVReg))(4,0))
   } ++ vxus.flatten.map(_.io.pipe_hazards).flatten.map { h =>
     h.valid && h.bits.eg === index_access_eg
   } ++ vxus.flatten.map(_.io.iter_hazards).flatten.map { h =>
@@ -507,7 +507,23 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   }
 
   clearVat(vls.io.iss.fire && vls.io.iss.bits.tail, vls.io.iss.bits.vat)
-  clearVat(vss.io.iss.fire && vss.io.iss.bits.tail, vss.io.iss.bits.vat)
+
+  // The permute sequencer reads the index and mask of a store, possibly after the store sequencer has read the data.
+  // Keep the tag until both are done. Otherwise a younger instruction becomes the oldest one, and its register reads
+  // block the index and mask reads that it waits for.
+  val vss_done = vss.io.iss.fire && vss.io.iss.bits.tail
+  val vps_done = vps.io.iss.fire && vps.io.iss.bits.tail
+  val vss_vat = vss.io.iss.bits.vat
+  val store_waits_for_vps = RegInit(VecInit.fill(1 << vParams.vatSz)(false.B))
+  val vps_has_store = !(vps_done && vps.io.vat === vss_vat) && (
+    vpissq.io.hazards.map(h => h.valid && h.bits.vat === vss_vat) :+
+    (vps.io.seq_hazard.valid && vps.io.seq_hazard.bits.vat === vss_vat)
+  ).orR
+  when (vss_done) { store_waits_for_vps(vss_vat) := vps_has_store }
+  when (vps_done) { store_waits_for_vps(vps.io.vat) := false.B }
+  clearVat(vss_done && !vps_has_store, vss_vat)
+  clearVat(vps_done && store_waits_for_vps(vps.io.vat), vps.io.vat)
+
   if (vParams.pipelinedVatClear) {
     flat_vxus.foreach(xu => clearVat(xu.io.completed.valid, xu.io.completed.bits))
   } else {

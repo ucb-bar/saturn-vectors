@@ -78,7 +78,7 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction])(implicit p: Parameters
       dis_inst.vconfig.vl <= offset,
       offset >= vlmax)
     val rs2 = Mux(dis_inst.rs1_is_rs2, dis_inst.rs1, dis_inst.rs2)
-    val renv2_arch_mask = get_arch_mask(rs2, dis_inst.emul)
+    val renv2_arch_mask = get_arch_mask(rs2, dis_inst.index_emul)
 
     valid := Mux(!slide, true.B, !slide_no_read)
     inst  := dis_inst
