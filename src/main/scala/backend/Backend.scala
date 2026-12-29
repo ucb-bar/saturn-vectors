@@ -314,13 +314,15 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     vxs.io.iss.ready := vxu.io.iss.ready
     vxu.io.iss.bits.viewAsSupertype(new ExecuteMicroOp(vxu.nFUs)) := vxs.io.iss.bits
 
+    vxu_iss.acc_none := false.B
     when (vxs_iss.acc) {
       val acc_data = vps.io.acc_data.bits
       when (vxs_iss.acc_fold) {
         val acc_fold_id = vxs_iss.acc_fold_id
         val folded = VecInit.tabulate(log2Ceil(dLenB))(i => acc_data((dLen >> i) - 1, dLen >> (i + 1)))(acc_fold_id)
 
-        vxu_iss.wmask := Mux(vxs_iss.tail, eewByteMask(vxs_iss.vd_eew), ~(0.U(dLenB.W)))
+        vxu_iss.acc_none := vps.io.acc_none
+        vxu_iss.wmask := Mux(vps.io.acc_none, 0.U, Mux(vxs_iss.tail, eewByteMask(vxs_iss.vd_eew), ~(0.U(dLenB.W))))
         vxu_iss.rvs1_elem := Mux(vxs_iss.acc_copy, vps.io.acc_init, folded)
         vxu_iss.rvs1_data := Mux(vxs_iss.acc_copy, vps.io.acc_init, folded)
         vxu_iss.rvs1_eew := vxs_iss.vd_eew
