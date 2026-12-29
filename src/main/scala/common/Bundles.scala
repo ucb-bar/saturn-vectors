@@ -81,6 +81,13 @@ class VectorIssueInst(implicit p: Parameters) extends CoreBundle()(p) with HasVe
   def writes_frf = !vmu && (funct3 === OPFVV)
   def sew = vconfig.vtype.vsew
 
+  // EEW and (log2) group size of the index operand of indexed memory accesses and gathers
+  def index_eew = Mux(vmu, mem_idx_size, Mux(funct3 === OPIVV && opif6 === OPIFunct6.rgatherei16, 1.U, sew))
+  def index_emul = {
+    val emul = (vconfig.vtype.vlmul_signed +& index_eew.zext) -& sew.zext
+    Mux(emul < 0.S, 0.U(2.W), Mux(emul > 3.S, 3.U(2.W), emul(1,0)))
+  }
+
   def isOpi = funct3.isOneOf(OPIVV, OPIVI, OPIVX)
   def isOpm = funct3.isOneOf(OPMVV, OPMVX)
   def isOpf = funct3.isOneOf(OPFVV, OPFVF)
