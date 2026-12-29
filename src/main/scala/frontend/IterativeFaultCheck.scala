@@ -269,7 +269,8 @@ class IterativeFaultCheck(implicit p: Parameters) extends CoreModule()(p) with H
       replay_kill := true.B
       io.retire := ff_nofault
       io.xcpt.valid := !ff_nofault
-      io.vstart.valid := !ff_nofault
+      io.vstart.valid := true.B
+      when (ff_nofault) { io.vstart.bits := 0.U }
       io.vconfig.valid := ff_nofault
       s1_kill := true.B
       im_access.io.flush := true.B
