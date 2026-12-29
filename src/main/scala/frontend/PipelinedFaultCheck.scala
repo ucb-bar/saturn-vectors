@@ -183,7 +183,9 @@ class PipelinedFaultCheck(edge: TLEdge, sgSize: Option[BigInt])(implicit p: Para
 
   // masked checks, even in the fast case, need to
   // to to ITC to get the precise element+address of the fault
-  when (s2_inst.vmu && s2_xcpt && !s2_inst.vm) {
+  // fault-only-first loads that start above element 0 need this too: the ITC reduces vl instead of trapping
+  val s2_ff = s2_inst.mop === mopUnit && s2_inst.umop === lumopFF
+  when (s2_inst.vmu && s2_xcpt && (!s2_inst.vm || (s2_ff && s2_inst.vstart =/= 0.U))) {
     s2_go_to_itc := true.B
     s2_generate_xcpt := false.B
   }
