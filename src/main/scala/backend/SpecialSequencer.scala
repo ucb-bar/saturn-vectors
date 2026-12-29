@@ -118,7 +118,7 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction])(implicit p: Parameters
 
   io.vat := inst.vat
   io.seq_hazard.valid := valid && (!acc || acc_e0)
-  io.seq_hazard.bits.rintent := hazardMultiply(Mux(acc, get_arch_mask(inst.rs1, 0.U), rvs2_mask | rvm_mask))
+  io.seq_hazard.bits.rintent := hazardMultiply(Mux(acc, FillInterleaved(egsPerVReg, get_arch_mask(inst.rs1, 0.U)), rvs2_mask | rvm_mask))
   io.seq_hazard.bits.wintent := false.B
   io.seq_hazard.bits.vat := inst.vat
 
