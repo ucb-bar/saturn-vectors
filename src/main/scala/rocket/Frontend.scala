@@ -54,7 +54,9 @@ class SaturnRocketFrontend(edge: TLEdge)(implicit p: Parameters) extends CoreMod
   when (RegEnable(ifc.io.busy || !io.tlb.req.ready, pfc.io.s0.tlb_req.valid)) { pfc.io.s1.tlb_resp.miss := true.B }
   ifc.io.tlb_resp := io.tlb.s1_resp
   when (RegEnable(!io.tlb.req.ready, ifc.io.s0_tlb_req.valid)) { ifc.io.tlb_resp.miss := true.B }
-  io.tlb.s2_kill := false.B
+  // Killed instructions must not start a page-table walk.
+  // The refill could evict the translation that an older, replayed access needs.
+  io.tlb.s2_kill := RegNext(pfc.io.s1.tlb_req.valid && io.core.killm, false.B)
 
   pfc.io.s2.scalar_store_pending := io.core.wb.store_pending
 
