@@ -33,7 +33,7 @@ class ScatterGatherAddrGen(sgSize: BigInt)(implicit p: Parameters) extends CoreM
   val vsgifqEntries = vParams.vsgifqEntries
 
   val resp_buffer = Reg(Vec(vsgifqEntries, Vec(sgPorts, UInt(8.W))))
-  val resp_busys  = Reg(Vec(vsgifqEntries, Vec(sgPorts, Bool())))
+  val resp_busys  = RegInit(VecInit.fill(vsgifqEntries, sgPorts)(false.B))
   val resp_bytes  = Reg(Vec(vsgifqEntries, UInt(log2Ceil(mLenB).W)))
   val resp_valids = RegInit(VecInit.fill(vsgifqEntries)(false.B))
   val fired = RegInit(VecInit.fill(sgPorts)(false.B))
