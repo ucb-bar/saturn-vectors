@@ -382,7 +382,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   val index_access_hazard = ((allSeqs.map(_.io.seq_hazard).map { h =>
     h.valid && ((h.bits.wintent & index_access_eg_oh) =/= 0.U)
   } ++ allIssQs.map(_.io.hazards).flatten.map { h =>
-    h.valid && h.bits.wintent(io.index_access.vrs)
+    h.valid && h.bits.wintent((index_access_eg >> log2Ceil(egsPerVReg))(4,0))
   } ++ vxus.flatten.map(_.io.pipe_hazards).flatten.map { h =>
     h.valid && h.bits.eg === index_access_eg
   } ++ vxus.flatten.map(_.io.iter_hazards).flatten.map { h =>
