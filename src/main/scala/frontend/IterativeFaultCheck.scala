@@ -182,6 +182,7 @@ class IterativeFaultCheck(implicit p: Parameters) extends CoreModule()(p) with H
   val s1_masked      = RegEnable(masked, valid)
   val s1_seg_hi      = RegEnable(seg_hi, valid)
   val s1_base        = RegEnable(base, valid)
+  val s1_indexaddr   = RegEnable(indexaddr(pgIdxBits-1,0), valid)
   val s1_tlb_valid   = RegEnable(tlb_valid, valid)
   val s1_tlb_addr    = RegEnable(tlb_addr, valid)
   val s1_seg_nf_consumed = RegEnable(seg_nf_consumed, valid)
@@ -210,6 +211,7 @@ class IterativeFaultCheck(implicit p: Parameters) extends CoreModule()(p) with H
   val s2_valid = RegNext(s1_valid && !s1_kill, false.B)
   val s2_eidx = RegEnable(s1_eidx, s1_valid)
   val s2_base = RegEnable(s1_base, s1_valid)
+  val s2_indexaddr = RegEnable(s1_indexaddr, s1_valid)
   val s2_tlb_resp = RegEnable(tlb_resp, s1_valid)
   val s2_tlb_addr = RegEnable(s1_tlb_addr, s1_valid)
   val s2_xcpt = RegEnable(xcpt, s1_valid)
@@ -222,6 +224,8 @@ class IterativeFaultCheck(implicit p: Parameters) extends CoreModule()(p) with H
 
   io.issue.valid := false.B
   io.issue.bits := inst
+  // The index register may change before the memory unit reads it. Hand over the page offset that was checked.
+  when (indexed) { io.issue.bits.rs1_data := s2_indexaddr }
   io.issue.bits.vstart := s2_eidx
   io.issue.bits.vconfig.vl := s2_eidx +& 1.U
   io.issue.bits.segend := inst.seg_nf

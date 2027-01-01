@@ -60,6 +60,7 @@ class SaturnShuttleUnit(implicit p: Parameters) extends ShuttleVectorUnit()(p) w
     vmu.io.scalar_check <> vfu.io.scalar_check
 
     io.backend_busy   := vu.io.busy || tl_if.module.io.mem_busy || sg_if.map(_.module.io.mem_busy).getOrElse(false.B) || vmu.io.busy
+    vfu.io.backend_busy := io.backend_busy
     io.set_vxsat      := vu.io.set_vxsat
     io.set_fflags     := vu.io.set_fflags
 

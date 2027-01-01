@@ -16,7 +16,6 @@ class AddrGen(implicit p: Parameters) extends CoreModule()(p) with HasVectorPara
     val tag = Flipped(Decoupled(UInt(dmemTagBits.W)))
     val op = Input(new VectorMemMacroOp)
     val maskindex = new Bundle {
-      val index = Input(UInt(64.W))
       val mask = Input(Bool())
       val eew = Output(UInt(2.W))
       val needs_mask = Output(Bool())
@@ -48,9 +47,9 @@ class AddrGen(implicit p: Parameters) extends CoreModule()(p) with HasVectorPara
     io.op.stride,
     (io.op.seg_nf +& 1.U) << io.op.elem_size))(pgIdxBits-1,0)
   val start_addr = io.op.base_offset + start_offset + (io.op.segstart << io.op.elem_size)
-  val index_offset = io.maskindex.index & eewBitMask(io.op.idx_size)
+  // The base offset of an indexed access already contains the index
   val eaddr = Mux(io.op.indexed,
-    io.op.base_offset + index_offset + Mux(r_head, io.op.segstart << io.op.elem_size, 0.U),
+    io.op.base_offset + Mux(r_head, io.op.segstart << io.op.elem_size, 0.U),
     Mux(r_head, start_addr, r_eaddr))
   val saddr = Mux(io.op.seg_nf =/= 0.U && !fast_segmented, Mux(r_head, eaddr, r_saddr), eaddr)
 
