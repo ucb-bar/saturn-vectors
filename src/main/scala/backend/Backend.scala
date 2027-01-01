@@ -529,7 +529,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   }.orR
 
   vm_busy := seq_inflight_wv0 || vdq_inflight_wv0
-  io.busy := vdq.io.deq.valid || allSeqs.map(_.io.busy).orR || vxus.flatten.map(_.io.busy).asUInt.orR
+  io.busy := vdq.io.deq.valid || allIssQs.map(_.io.deq.valid).orR || allSeqs.map(_.io.busy).orR || vxus.flatten.map(_.io.busy).asUInt.orR
   io.set_vxsat := vxus.flatten.map(_.io.set_vxsat).asUInt.orR
   io.set_fflags.valid := vxus.flatten.map(_.io.set_fflags.valid).asUInt.orR
   io.set_fflags.bits  := vxus.flatten.map( xu => Mux(xu.io.set_fflags.valid, xu.io.set_fflags.bits, 0.U)).reduce(_|_)

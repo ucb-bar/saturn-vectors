@@ -25,13 +25,21 @@ class SaturnRocketFrontend(edge: TLEdge)(implicit p: Parameters) extends CoreMod
     val mask_access = Flipped(new VectorMaskAccessIO)
 
     val scalar_check = Flipped(new ScalarMemOrderCheckIO)
+
+    val backend_busy = Input(Bool())
   })
 
   val pfc = Module(new PipelinedFaultCheck(edge, None))
   val ifc = Module(new IterativeFaultCheck)
 
+  // Instructions of different privilege modes never share the vector unit. The first one after a change of the mode
+  // waits until the unit is idle.
+  val mode       = Cat(io.core.status.debug, io.core.status.v, io.core.status.prv)
+  val last_mode  = RegEnable(mode, pfc.io.s0.in.valid)
+  val mode_stall = mode =/= last_mode && (io.backend_busy || io.core.trap_check_busy)
+
   pfc.io.sg_base            := DontCare
-  pfc.io.s0.in.valid        := io.core.ex.valid && !ifc.io.busy
+  pfc.io.s0.in.valid        := io.core.ex.valid && !ifc.io.busy && !mode_stall
   pfc.io.s0.in.bits.inst    := io.core.ex.inst
   pfc.io.s0.in.bits.pc      := io.core.ex.pc
   pfc.io.s0.in.bits.status  := io.core.status
@@ -40,7 +48,7 @@ class SaturnRocketFrontend(edge: TLEdge)(implicit p: Parameters) extends CoreMod
   pfc.io.s0.in.bits.rs1     := io.core.ex.rs1
   pfc.io.s0.in.bits.rs2     := io.core.ex.rs2
   pfc.io.s0.in.bits.phys    := false.B
-  io.core.ex.ready          := !ifc.io.busy
+  io.core.ex.ready          := !ifc.io.busy && !mode_stall
 
   pfc.io.s1.rs1.valid := pfc.io.s1.inst.isOpf && !pfc.io.s1.inst.vmu
   pfc.io.s1.rs1.bits  := io.core.mem.frs1

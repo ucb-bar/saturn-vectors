@@ -27,6 +27,8 @@ class SaturnShuttleFrontend(sgSize: Option[BigInt], edge: TLEdge)(implicit p: Pa
     val mask_access = Flipped(new VectorMaskAccessIO)
 
     val scalar_check = Flipped(new ScalarMemOrderCheckIO)
+
+    val backend_busy = Input(Bool())
   })
 
   val pfc = Module(new PipelinedFaultCheck(edge, sgSize))
@@ -34,8 +36,14 @@ class SaturnShuttleFrontend(sgSize: Option[BigInt], edge: TLEdge)(implicit p: Pa
 
   val replayed = RegInit(false.B)
 
+  // Instructions of different privilege modes never share the vector unit. The first one after a change of the mode
+  // waits until the unit is idle.
+  val mode       = Cat(io.core.status.debug, io.core.status.v, io.core.status.prv)
+  val last_mode  = RegEnable(mode, pfc.io.s0.in.valid)
+  val mode_stall = mode =/= last_mode && (io.backend_busy || io.core.trap_check_busy)
+
   pfc.io.sg_base            := io.sg_base
-  pfc.io.s0.in.valid        := io.core.ex.valid && !ifc.io.busy && !(replayed && !io.issue.ready)
+  pfc.io.s0.in.valid        := io.core.ex.valid && !ifc.io.busy && !(replayed && !io.issue.ready) && !mode_stall
   pfc.io.s0.in.bits.inst    := io.core.ex.uop.inst
   pfc.io.s0.in.bits.pc      := io.core.ex.uop.pc
   pfc.io.s0.in.bits.status  := io.core.status
@@ -44,7 +52,7 @@ class SaturnShuttleFrontend(sgSize: Option[BigInt], edge: TLEdge)(implicit p: Pa
   pfc.io.s0.in.bits.rs1     := io.core.ex.uop.rs1_data
   pfc.io.s0.in.bits.rs2     := io.core.ex.uop.rs2_data
   pfc.io.s0.in.bits.phys    := !(io.core.status.dprv <= PRV.S.U && io.core.satp.mode(io.core.satp.mode.getWidth-1))
-  io.core.ex.ready          := !ifc.io.busy && !(replayed && !io.issue.ready)
+  io.core.ex.ready          := !ifc.io.busy && !(replayed && !io.issue.ready) && !mode_stall
 
   pfc.io.s1.rs1.valid := pfc.io.s1.inst.isOpf && !pfc.io.s1.inst.vmu
   pfc.io.s1.rs1.bits := io.core.mem.frs1
